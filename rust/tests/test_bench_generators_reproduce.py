@@ -120,6 +120,7 @@ UNATTRIBUTED_TILES = {
         "rmsnorm_v41_1x5120_decode",
         "rmsnorm_v41_8x1280_quarter",
         "rope_v41_8x64",
+        "rope_v41_halves_8x64",  # hand-authored halves RoPE (4 GM args: x, cos, sin, out)
         "swiglu_v41_1x2304",
         "topk_v41_1x384_k6",
         # These two carry a `searched` KEY whose value is `null`, beside a

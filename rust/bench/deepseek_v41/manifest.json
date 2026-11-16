@@ -27,9 +27,9 @@
   "a_refusal_is_a_result": "Six distinct bounds are hit across this corpus -- a row-major tile bound, the unified-buffer budget, a blocked-matmul N multiple, an operand-load form, an mxfp4 pair-count multiple, and a fractal stride. Each is recorded per representation, because the two emitters check different things and disagree about several of these kernels. Of the kernels the PTO emitter refuses, tile-search finds an accepted tiling for most; the ones it cannot are the ones whose bound is not a tile extent at all, and that distinction is the single most useful thing this corpus says.",
   "totals": {
     "kernels": 17,
-    "tile": 17,
-    "pto": 15,
-    "ascendc": 17,
+    "tile": 18,
+    "pto": 18,
+    "ascendc": 18,
     "tile_rs": 17,
     "pto_refused": 4,
     "rescued_by_search": 5,
@@ -46,7 +46,6 @@
       "pto": "pto/argmax_v41_8x129280.pto",
       "pto_refused": "mlir_to_pto has no arm for `__tile_argmax_rows_i32`; the AscendC per-row arm carries this kernel. Its .pto is NOT claimed.",
       "ascendc": "ascendc/argmax_v41_8x129280.cpp",
-      "tile-rs": null,
       "tile_rs_refused": "no PTO to lift",
       "searched": {
         "tile": "searched/argmax_v41_8x129280.tile",
@@ -69,10 +68,9 @@
     },
     "argmax_v41_8x131072_pad": {
       "tile": "tile/argmax_v41_8x131072_pad.tile",
-      "pto": null,
+      "pto": "pto/argmax_v41_8x131072_pad.pto",
       "pto_refused": "mlir_to_pto has no arm for `__tile_argmax_rows_i32`; the AscendC per-row arm carries this kernel. Its .pto is NOT claimed.",
       "ascendc": "ascendc/argmax_v41_8x131072_pad.cpp",
-      "tile-rs": null,
       "tile_rs_refused": "no PTO to lift",
       "searched": {
         "tile": "searched/argmax_v41_8x131072_pad.tile",
@@ -90,7 +88,8 @@
       "ascendc_sha256_16": "f5b7d9f040baabc0",
       "device_check": "PASS 2026-11-10 on 910B2 (910b 101.245.76.149, opencompass-01): rows=8 cols=131072 all eight indices exact against ORACLE 58, first=43690 last=52349, first_bad=-1. Ties resolve to the FIRST index. The plane is streamed per row, so the 8 x 131072 f32 load (4.1 MB) never has to fit UB; indices are written as i32, not 8x8 f32.",
       "tile_rs": "tile-rs/argmax_v41_8x131072_pad.rs",
-      "tile_rs_sha256_16": "812056bf820ef1dd"
+      "tile_rs_sha256_16": "812056bf820ef1dd",
+      "pto_sha256_16": "ddf56f52fe3aeb64"
     },
     "gemm_f16_lmhead_v41_16x5120x12928": {
       "tile": "tile/gemm_f16_lmhead_v41_16x5120x12928.tile",
@@ -99,7 +98,6 @@
       "ascendc": "ascendc/gemm_f16_lmhead_v41_16x5120x12928.cpp",
       "ascendc_sha256_16": "7e0364b6fb6f12a8",
       "ascendc_refusal_retired_2026_11_09_blocked_cube": "UB overflow in kernel 'bm_gemm_f16_16_5120_12928': buffer 0 needs 81920 elements (163840 bytes) but only 94208 bytes available per buffer (188416 UB / 2 slots). Reduce the number of buffers or the element count. This body accumulates across the width -- a reduction, a matmul or a matvec -- so the chunked path is NOT the repair: a chunk boundary would change the answer. It needs a blocked arm that carries the accumulation, which mlir_to_cpp does not have for this operation. mlir_to_pto does, and emits `pto.tmatmul.acc` under an scf.for nest.",
-      "tile-rs": null,
       "tile_rs_refused": "refused bench/deepseek_v41/pto/gemm_f16_lmhead_v41_16x5120x12928.pto: `bm_gemm_f16_16_5120_12928_aic` and `bm_gemm_f16_16_5120_12928_aiv` are the cube and vector halves of ONE kernel, linked by a          cross-core FIFO",
       "ascendc_refusal_reinstated_2026_11_08": "REINSTATED 2026-11-08 (iteration 34), and the 2026-11-08 retraction above was WRONG. The retracted text named 'buffer 0 needs 81920 elements (163840 bytes)'. Those are exactly the numbers the artefact still had: pipe.InitBuffer(tbuf0, 51712) against a DataCopy(buf0, gm0Tensor, 16*5120) of 163840 bytes. The refusal was correct and the emitter had merely stopped DETECTING it. ROOT CAUSE, one token: mlir_to_cpp stands its chunker down for a body that accumulates across the width, via a case-sensitive substring search over the emitted text for [\"ReduceMax\", \"ReduceSum\", \"tile_matmul\", \"argmax\", \"tile_matvec\"] -- and the matmul arm writes the marker TILE_DEGENERATE_MATMUL, so `tile_matmul` matched NOTHING. Measured: 0 of the corpus's artefacts contain the string `tile_matmul`, while 5 contain TILE_DEGENERATE_MATMUL. With the chunker wrongly engaged, the body chunked its flat element count (66191360 as 2560 x 25856) while the matmul arm kept indexing the unchunked extents, and the capacity check passed because it sized the CHUNK (3 x 51712 = 155136 < 194560). The device verdict was 507035 at aclrtSynchronizeStream. The needle now matches what the arm emits, the body is offered to the capacity check unchunked, and that check refuses it with its own computed bound -- the message in ascendc_refused below, taken from the tool.",
       "ascendc_refusal_retracted_2026_11_08_WRONG": "This row recorded ascendc_refused = \"UB overflow in kernel 'bm_gemm_f16_16_5120_12928': buffer 0 needs 81920 elements (163840 bytes) but only 62784 bytes available per buffer (188416 UB / 3 slots)....\" and the emitter ACCEPTS this kernel: `pto-to-ascendc <its .tile>` exits 0 and writes the artefact now recorded above. The refusal claim was stale -- a UB bound that the buffer reuse and chunked-emission work stopped hitting -- and nothing re-ran it, because the only AscendC byte-identity gate pointed at bench/playground16. A stale REFUSAL is the same defect class as a stale artefact in the opposite direction: it understates the emitter and makes the corpus's refusal spread wrong.",
@@ -113,7 +111,6 @@
       "ascendc": "ascendc/gemm_f16_lmhead_v41_16x5120x16160.cpp",
       "ascendc_sha256_16": "af1fa862edb14d16",
       "ascendc_refusal_retired_2026_11_09_blocked_cube": "UB overflow in kernel 'bm_gemm_f16_16_5120_16160': buffer 0 needs 81920 elements (163840 bytes) but only 94208 bytes available per buffer (188416 UB / 2 slots). Reduce the number of buffers or the element count. This body accumulates across the width -- a reduction, a matmul or a matvec -- so the chunked path is NOT the repair: a chunk boundary would change the answer. It needs a blocked arm that carries the accumulation, which mlir_to_cpp does not have for this operation. mlir_to_pto does, and emits `pto.tmatmul.acc` under an scf.for nest.",
-      "tile-rs": null,
       "tile_rs_refused": "refused bench/deepseek_v41/pto/gemm_f16_lmhead_v41_16x5120x16160.pto: `bm_gemm_f16_16_5120_16160_aic` and `bm_gemm_f16_16_5120_16160_aiv` are the cube and vector halves of ONE kernel, linked by a          cross-core FIFO, and the tile API has no form for that: `tile_std` contains no          occurrence of `c2v`, `aic` or `aiv`, so this is not a missing wrapper over an          existing intrinsic. The accumulator tile also changes dtype in flight -- pushed          i32, popped f16 -- by the `acc_push_epilogue` attribute on the pipe rather than          by any op a lift could emit. And the geometry is an emit-time environment knob          (`TILERS_GMM_BLOCKS`, `TILERS_GMM_NB`) that above 1 adds a cross-block reduction          and fixes the blockDim the kernel must be launched at, so the lifted source would          not determine the artifact. Modelling the unmodelled ops would not change any of          the three",
       "searched": null,
       "search_found_nothing": "every candidate tiling was refused too. The bound is not a tile extent: see pto_refused above, which names a structural constraint (an N multiple, or an operand-load form) that a tiling search cannot move.",
@@ -132,18 +129,16 @@
       "pto_sha256_16": "498bce476eac6241",
       "ascendc": "ascendc/gemm_i8_v41_16x5120x2304.cpp",
       "ascendc_refused": "mlir_to_cpp has no arm for `__tile_matmul_i8_acc_i32_dequant_f16`; implemented: __tile_matmul_f32, __tile_matmul_transposed_f32, __tile_matmul_cube, __tile_matmul_f16, __tile_matmul_transposed_f16. Emitting it would sile",
-      "tile-rs": null,
       "tile_rs_refused": "refused bench/deepseek_v41/pto/gemm_i8_v41_16x5120x2304.pto: `bm_gemm_i8_16_5120_2304_aic` and `bm_gemm_i8_16_5120_2304_aiv` are the cube and vector halves of ONE kernel, linked by a          cross-core FIFO, and the til",
       "tile_rs": "tile-rs/gemm_i8_v41_16x5120x2304.rs",
       "tile_rs_sha256_16": "ec542aeb404d5d09"
     },
     "gemm_i8_v41_1x5120x2304": {
       "tile": "tile/gemm_i8_v41_1x5120x2304.tile",
-      "pto": null,
+      "pto": "pto/gemm_i8_v41_1x5120x2304.pto",
       "pto_refused": "matmul_i8: call has 6 argument(s); `matmul_i8` takes 7 -- (dst, a, b, scale, m, k, n). A short call is NOT read as a shorter form here: the shape operands are positional, so the missing one would silently become 0 and the failure would surface later under a different name. Fix the call in the .tile source.",
       "ascendc": "ascendc/gemm_i8_v41_1x5120x2304.cpp",
       "ascendc_refused": "mlir_to_cpp has no arm for `__tile_matmul_i8_acc_i32_dequant_f16`; implemented: __tile_matmul_f32, __tile_matmul_transposed_f32, __tile_matmul_cube, __tile_matmul_f16, __tile_matmul_transposed_f16. Emitting it would sile",
-      "tile-rs": null,
       "tile_rs_refused": "no PTO to lift",
       "searched": null,
       "search_found_nothing": "every candidate tiling was refused too. The bound is not a tile extent: see pto_refused above, which names a structural constraint (an N multiple, or an operand-load form) that a tiling search cannot move.",
@@ -155,7 +150,8 @@
       },
       "pto_refused_rediagnosed_2026_11_09": "WAS: matmul_i8: both operand loads must be deferred for blocked emit (a.deferred=false, b.deferred=false); detect_blocked_matmul_loads must mark i8 matmul inputs -- a MISDIAGNOSIS. The .tile call carries six args to the seven-arg dequant form, so `%m` was read as the scale pointer, `%k` as M, `%n` as K and N became 0; detect_blocked_matmul_loads requires seven args too and had correctly skipped the line. The emitter now checks arity before any positional read, and the refusal names the call.",
       "tile_rs": "tile-rs/gemm_i8_v41_1x5120x2304.rs",
-      "tile_rs_sha256_16": "06163228c3efaa34"
+      "tile_rs_sha256_16": "06163228c3efaa34",
+      "pto_sha256_16": "cb15867206126b78"
     },
     "mx4pk_v41_5120x2304": {
       "tile": "tile/mx4pk_v41_5120x2304.tile",
@@ -163,7 +159,6 @@
       "pto_sha256_16": "bb83d0c832e50558",
       "pto_refused_retracted_2026_11_09": "RETRACTED 2026-11-09: the bound was a KNOB DEFAULT read as a divisor, not a capability. TILE_MXFP4_PAIRS_PER_CHUNK caps the chunk at 64 and the code took min(np_total, cap) and then refused when that did not divide the pair count. 80 pairs is not a multiple of 64 and never will be. mlir_to_pto now takes the largest chunk at or below the cap that divides the pair count and is a multiple of 8 (npc * 4 must be a multiple of 32 for the row_major none_box partials tile), which is 40 here: two chunks of 40 pairs, and ptoas 0.68 accepts it at rc=0. Kept rather than deleted so the refusal that licensed `pto: null` records its retirement. Was: mul_mv_id_mxfp4_pk: pair count (80) must be a multiple of the 64 chunk",
       "ascendc": "ascendc/mx4pk_v41_5120x2304.cpp",
-      "tile-rs": null,
       "tile_rs_refused": "refused bench/deepseek_v41/pto/mx4pk_v41_5120x2304.pto: `pto.get_block_idx` for `%pto24` is not lifted. `tile_std::get_block_idx` does exist, at the `tile_std` crate root -- but importing it would not help: `mlir_to_pto` deletes any line containing `get_block_idx`, and the grid-stride `scf.for` around this op is synthesised by that emitter from the kernel's shape rather than read from its input. This file is the expansion of one whole-kernel `__tile_*` call, and that call does not determine it: the tiling comes from an emit-time environment knob, so several corpus artifacts are the SAME call at different geometries and would all lift to the same Rust",
       "tile_rs_refused_repointed_2026_11_09": "Was \"no PTO to lift\", which was DERIVED from this kernel's PTO refusal -- retracted the same day when the chunk cap was fixed. A derived refusal outliving its cause points at nothing. The real blocker is structural and documented at length in ptoas_rs: mlir_to_pto deletes any line containing get_block_idx, the grid-stride scf.for around it is synthesised by that emitter from the kernel's shape rather than read from its input, and this artefact is the knob-driven expansion of one whole-kernel call -- so lifting it to that call would emit identical Rust for files that differ. Kept out of the refusal text itself because every refusal is classified into exactly one kind and a quotation of the old one made this match two.",
       "searched": {
@@ -188,7 +183,6 @@
       "tile": "tile/quant_i8_v41_8x5120.tile",
       "pto": "pto/quant_i8_v41_8x5120.pto",
       "ascendc": "ascendc/quant_i8_v41_8x5120.cpp",
-      "tile-rs": null,
       "tile_rs_refused": "refused bench/deepseek_v41/pto/quant_i8_v41_8x5120.pto: partition view `%pto1_u0` is a 8x1280 window of a 8x5120 parent; its rows are 5120 elements apart in memory while the tile call reads 10240 contiguous ones, so the lift would read past each row",
       "searched": {
         "tile": "searched/quant_i8_v41_8x5120.tile",
@@ -252,7 +246,6 @@
       "tile": "tile/rmsnorm_v41_8x5120.tile",
       "pto": "pto/rmsnorm_v41_8x5120.pto",
       "ascendc": "ascendc/rmsnorm_v41_8x5120.cpp",
-      "tile-rs": null,
       "tile_rs_refused": "refused bench/deepseek_v41/pto/rmsnorm_v41_8x5120.pto: `pto.barrier` cannot be dropped in `bm_rmsnorm_8_5120`: `%pto5` is written in place (it is both an input and the output of one op), so two PTO ops share a buffer that the lifted Rust represents as two separate values. The tile API cannot express a barrier either -- `mlir_to_pto` SKIPS any `__tile_pipe_barrier` line, so a call would not survive a recompile -- which leaves refusing as the only option",
       "searched": {
         "tile": "searched/rmsnorm_v41_8x5120.tile",
@@ -318,7 +311,6 @@
       "pto": "pto/topk_v41_1x384_k6.pto",
       "pto_sha256_16": "3985bad8c9ffbd43",
       "ascendc": "ascendc/topk_v41_1x384_k6.cpp",
-      "tile-rs": null,
       "tile_rs_refused": "refused bench/deepseek_v41/pto/topk_v41_1x384_k6.pto: tile_buf missing/unknown dtype",
       "ascendc_sha256_16": "408a8bd3baeb4d01",
       "ascendc_refused_retracted_2026_11_08": "RETRACTED: the arm did not exist and now does. mlir_to_cpp gains __tile_topk_f32. Top-k is k selection passes of ReduceMax plus a scalar first-hit scan, masking each taken position out of a WORKING COPY so the source survives -- it is read twice in the sigmoid variant. The k VALUES leave through the kernel's own store and the k INDICES through the GM pointer the intrinsic takes as its third operand, as int32, the same decision as the argmax index. Was: mlir_to_cpp has no arm for `__tile_topk_f32`. Emitting it would drop the operation silently: the dispatch skips calls it does not match, so the kernel would compile, run, and quietly omit this step.",
@@ -373,6 +365,14 @@
       "device_check_why_it_is_new": "The semantics is sourced, not chosen: the engine's CPU reference attn_dispatch.rs:1428-1490 pushes attn_sinks[h] as an extra score, scales QK by 1/sqrt(head_dim), and starts V accumulation at scores[1]. The old ORACLE 23 is the additive-bias stage probe and cannot score this arm.",
       "tile_rs": "tile-rs/attention_decode_v41_1x512.rs",
       "tile_rs_sha256_16": "1add918ccaec6ef6"
+    },
+    "rope_v41_halves_8x64": {
+      "tile": "tile/rope_v41_halves_8x64.tile",
+      "pto": "pto/rope_v41_halves_8x64.pto",
+      "pto_sha256_16": "38ca753e22f7dad7",
+      "ascendc": "ascendc/rope_v41_halves_8x64.cpp",
+      "ascendc_sha256_16": "137ded2cacd0a2e6",
+      "halves_formulation_2026_11_16": "REAL ROTATION at any position. Uses __tile_rope_halves_f32 (4 GM args: x, cos, sin, out) instead of the __tile_rope_f32 stub (2 args). The host pre-computes cos(pos*freq) and sin(pos*freq) tables as 8x32 f32 buffers. Supersedes rope_v41_8x64 for the decode loop: that entry is exact only at pos=0, while this one handles any position. Device-verification pending (needs the engine to supply cos/sin tables)."
     }
   },
   "estimated_decode_kernels": {

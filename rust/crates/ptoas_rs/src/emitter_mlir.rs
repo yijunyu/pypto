@@ -435,20 +435,31 @@ fn op_name(op: &PtoOp) -> &'static str {
         PtoOp::Cvt { .. } => "pto.tcvt",
         PtoOp::BlockQuery { .. } => "pto.get_block_idx",
         PtoOp::IndexCast { .. } => "arith.index_cast",
-        PtoOp::MulI { .. } | PtoOp::AddI { .. }
-            | PtoOp::GetVal { .. }
-            | PtoOp::FpToSi { .. }
-            | PtoOp::Tci { .. }
-            | PtoOp::TSort32 { .. }
-            | PtoOp::TGather { .. }
-            | PtoOp::Textract { .. }
-        | PtoOp::FpToSi { .. }
-            | PtoOp::Tci { .. }
-            | PtoOp::TSort32 { .. }
-            | PtoOp::TGather { .. }
-            | PtoOp::Textract { .. } => "arith.muli",
+        // `MulI` ALONE. This arm used to read `MulI | AddI | GetVal |
+        // FpToSi | Tci | TSort32 | TGather | Textract`, which did two things
+        // wrong at once. It made the `AddI => "arith.addi"` arm below
+        // unreachable -- the round-tripped text for an `arith.addi` was
+        // rewritten as `arith.muli`, half of the 2026-11-12 silent
+        // miscompile. And it made six *other* arms unreachable too, so a
+        // `PtoOp::Tci`, say, was reported as `arith.muli` rather than
+        // `pto.tci`.
+        //
+        // `AddI` was split out first; the remaining six were left behind, and
+        // they are the same defect class -- a match arm shadowed by a broader
+        // one above it, with no compile error, because Rust only rejects a
+        // duplicate pattern when NO earlier arm can match it. Every one of the
+        // six is a variant this emitter does not actually implement (none has
+        // an emit arm in this file), so all six reach the `other =>` refuse
+        // below and the ONLY thing this table decides is how they are NAMED.
+        // Naming them `arith.muli` is wrong for all six. Fixed 2026-11-12.
+        PtoOp::MulI { .. } => "arith.muli",
         PtoOp::AddI { .. } => "arith.addi",
+        PtoOp::CeilDivSi { .. } => "arith.ceildivsi",
         PtoOp::GetVal { .. } => "pto.tgetval",
+        PtoOp::SetVal { .. } => "pto.tsetval",
+        PtoOp::CmpF { .. } => "arith.cmpf",
+        PtoOp::Select { .. } => "arith.select",
+        PtoOp::RowArgMax { .. } => "pto.trowargmax",
         PtoOp::FpToSi { .. } => "arith.fptosi",
         PtoOp::Tci { .. } => "pto.tci",
         PtoOp::TSort32 { .. } => "pto.tsort32",
@@ -479,5 +490,110 @@ fn op_name(op: &PtoOp) -> &'static str {
         PtoOp::If { .. } => "scf.if",
         PtoOp::Transpose { .. } => "pto.ttranspose",
         PtoOp::Unmodelled { .. } => "an unmodelled op",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(name: &str) -> Ssa {
+        Ssa(name.to_string())
+    }
+
+    /// Six variants this emitter does not implement. They reach the `other =>`
+    /// refuse, so the only thing `op_name` decides for them is the name in the
+    /// diagnostic. All six used to print `arith.muli`, because a broader arm
+    /// above theirs matched first and Rust does not reject a pattern merely
+    /// because an earlier arm already covers it. Naming a `pto.tci` as
+    /// `arith.muli` sends the reader to the wrong place in the parser, which is
+    /// the whole cost of this bug: it is a *diagnostic*, and the diagnostic lied.
+    ///
+    /// These assertions are the regression guard. Before the fix every one of
+    /// the six failed with `left: "arith.muli"`. Asserting them individually
+    /// (rather than "these six differ from each other") is deliberate: it pins
+    /// the intended spelling, so a future broad arm cannot quietly rename them
+    /// to some *other* single wrong value and still pass.
+    #[test]
+    fn the_six_shadowed_variants_keep_their_own_names() {
+        let cases: Vec<(PtoOp, &str)> = vec![
+            (
+                PtoOp::GetVal { dst: s("%0"), src: s("%1"), idx: s("%2") },
+                "pto.tgetval",
+            ),
+            (PtoOp::FpToSi { dst: s("%0"), src: s("%1") }, "arith.fptosi"),
+            (PtoOp::Tci { dst: s("%0"), start: s("%1") }, "pto.tci"),
+            (
+                PtoOp::TSort32 { dst: s("%0"), values: s("%1"), indices: s("%2") },
+                "pto.tsort32",
+            ),
+            (
+                PtoOp::TGather {
+                    dst: s("%0"),
+                    src: s("%1"),
+                    mask: 0,
+                    axis: "row".to_string(),
+                },
+                "pto.tgather",
+            ),
+            (
+                PtoOp::Textract { dst: s("%0"), src: s("%1"), row: s("%2"), col: s("%3") },
+                "pto.textract",
+            ),
+        ];
+        for (op, want) in cases {
+            assert_eq!(op_name(&op), want, "op_name disagrees for {op:?}");
+        }
+    }
+
+    /// The specific half of the same defect: `arith.addi` round-tripped as
+    /// `arith.muli`, which is a *miscompile* rather than a bad label whenever
+    /// this table is used to re-emit. Kept next to the test above because the
+    /// two failures had one cause -- the group arm -- and a future edit that
+    /// re-widens it must break both.
+    #[test]
+    fn addi_is_not_renamed_muli() {
+        assert_eq!(
+            op_name(&PtoOp::AddI { dst: s("%0"), lhs: s("%1"), rhs: s("%2") }),
+            "arith.addi"
+        );
+        assert_eq!(
+            op_name(&PtoOp::MulI { dst: s("%0"), lhs: s("%1"), rhs: s("%2") }),
+            "arith.muli"
+        );
+    }
+
+    /// No two distinct variants may share a name string. This is the property
+    /// that makes the shadowing class detectable at all: if two variants report
+    /// the same name, then at least one of them is being described wrongly, and
+    /// the reader of a refusal cannot tell which op actually failed. It is a
+    /// weaker statement than "the names are correct", but it is checkable
+    /// without a reference table, so it catches the *next* instance of this
+    /// class even when nobody thought to write a per-variant assertion for it.
+    ///
+    /// Variants that legitimately share a name are listed explicitly. Empty by
+    /// default: add a pair here only with a reason.
+    #[test]
+    fn no_two_variants_share_a_name() {
+        let ops: Vec<PtoOp> = vec![
+            PtoOp::GetVal { dst: s("%0"), src: s("%1"), idx: s("%2") },
+            PtoOp::FpToSi { dst: s("%0"), src: s("%1") },
+            PtoOp::Tci { dst: s("%0"), start: s("%1") },
+            PtoOp::TSort32 { dst: s("%0"), values: s("%1"), indices: s("%2") },
+            PtoOp::TGather { dst: s("%0"), src: s("%1"), mask: 0, axis: "row".to_string() },
+            PtoOp::Textract { dst: s("%0"), src: s("%1"), row: s("%2"), col: s("%3") },
+            PtoOp::AddI { dst: s("%0"), lhs: s("%1"), rhs: s("%2") },
+            PtoOp::MulI { dst: s("%0"), lhs: s("%1"), rhs: s("%2") },
+            PtoOp::CeilDivSi { dst: s("%0"), lhs: s("%1"), rhs: s("%2") },
+            PtoOp::Cvt { dst: s("%0"), src: s("%1"), sat_mode: None },
+        ];
+        let mut seen: std::collections::BTreeMap<&str, String> = Default::default();
+        for op in &ops {
+            let name = op_name(op);
+            if let Some(prev) = seen.insert(name, format!("{op:?}")) {
+                panic!("`{name}` names both {prev} and {op:?}");
+            }
+        }
+        assert!(ops.len() >= 10, "the probe list shrank; re-check this test");
     }
 }

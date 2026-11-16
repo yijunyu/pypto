@@ -126,7 +126,11 @@ pub fn emit_module(m: &PtoModule) -> Result<String, String> {
 ///    A lifted Rust kernel carries neither the knob nor a blockDim.
 ///
 /// So this is the same closure as the whole-kernel `__tile_*` tier, reached by
-/// a different route. See `tests/cross_core_pair.rs`.
+/// a different route. See `tests/the_lift_refusals_have_a_ceiling.rs`, which
+/// measures how many of the declared artifacts reach this function (4, all
+/// STRUCTURAL/aic-aiv) and is the only place their count is asserted.
+/// It cited `tests/cross_core_pair.rs` until 2026-11-12; no such file exists,
+/// and the fixtures that DO cover this are `tests/fixtures/cross_core/`.
 fn cross_core_pair(m: &PtoModule) -> Option<String> {
     let cube = m
         .funcs
@@ -305,6 +309,20 @@ fn barrier_blocker(
     ops: &[PtoOp],
     windows: &BTreeMap<Ssa, Result<Window, String>>,
 ) -> Option<String> {
+    barrier_blocker_scoped(ops, windows, false)
+}
+
+/// `in_loop` is true once the walk is inside any `scf.for` body, at any depth.
+///
+/// It exists because the same-view store/load shortcut below is only sound for
+/// straight-line code: the recursion rebuilds `stored` per region, so a
+/// loop-carried dependency would otherwise be indistinguishable from a
+/// program-ordered one. See the call site.
+fn barrier_blocker_scoped(
+    ops: &[PtoOp],
+    windows: &BTreeMap<Ssa, Result<Window, String>>,
+    in_loop: bool,
+) -> Option<String> {
     // OPT-IN, never silent: an explicit environment flag says the caller
     // guarantees distinct argument pointers (the direct-invoke harness mallocs
     // each argument separately). Without it the cross-argument case stays
@@ -330,19 +348,62 @@ fn barrier_blocker(
                 // lifted Rust: the calls run in sequence, and the later store
                 // wins for any overlapping bytes. A barrier between them orders
                 // writes that the call order already orders, so it can be
-                // dropped. Only a LOAD after a store needs the disjointness
-                // argument (it reads what the store wrote).
+                // dropped -- BUT ONLY WHEN THE SPANS CANNOT OVERLAP.
+                //
+                // The disjointness argument is not a convenience here, it is the
+                // same one the load case below needs, and the module doc of
+                // `tests/view_offsets_and_linearity.rs` says so: part (2) of
+                // that change was "two stores whose spans cannot overlap no
+                // longer block the barrier drop, because an ORDERING between
+                // accesses that never meet is not an ordering". The word is
+                // CANNOT: an ordering between two stores that DO meet is a real
+                // ordering, and dropping its barrier is a soundness hole.
+                //
+                // Until 2026-11-13 this arm pushed the view and returned, so it
+                // dropped the barrier for EVERY store pair -- two stores to one
+                // window, and a third store overlapping the first. Both are
+                // exactly the cases the tests perturb a real artifact into, and
+                // both lifted at exit 0 with the stores emitted back to back.
+                // Measured at HEAD as well as in the working tree, so this was
+                // dated before the round: the required string was never emitted.
+                //
+                // `provably_disjoint` answers `false` for anything unknown --
+                // a missing window, an unresolved one, two different base
+                // pointers (which may alias at the call site), or a symbolic
+                // offset. So the refusal below is the conservative direction,
+                // and only a pair proven not to meet is allowed to drop.
+                if let Some(prev) = stored
+                    .iter()
+                    .find(|p| !provably_disjoint(windows, view, p))
+                {
+                    return Some(format!(
+                        "a second `pto.tstore` to `{}` follows an earlier `pto.tstore` to `{}` \
+                         that it is not known to miss, and the barrier between them is the only \
+                         thing ordering two writes whose spans may overlap",
+                        view.0, prev.0
+                    ));
+                }
                 stored.push(view);
-
             }
             PtoOp::TLoad { view, .. } => {
                 if let Some(prev) = stored.iter().find(|p| {
-                    // The SAME view SSA means a load after its own store: the
-                    // lifted Rust calls the two in program order on the same raw
-                    // pointer, which is a true dependency. A DIFFERENT view is
-                    // the case the raw-pointer model cannot order, unless the
-                    // opt-in disjoint-arguments flag covers it.
-                    if (*p).0 == view.0 {
+                    // The SAME view SSA means a load after its own store: in
+                    // straight-line code the lifted Rust calls the two in
+                    // program order on the same raw pointer, which is a true
+                    // dependency.
+                    //
+                    // INSIDE A LOOP THAT IS FALSE, and this was a real
+                    // soundness hole until 2026-11-12. Program order orders
+                    // iteration N's store against iteration N's load, but the
+                    // loop CARRIES the value: iteration N+1's load reads what
+                    // iteration N's store wrote, and only the barrier made the
+                    // write visible. The `stored` vector is rebuilt per region
+                    // by the recursion below, so without this flag the
+                    // loop-carried case looked exactly like the safe one. Found
+                    // by `tests/barrier.rs::a_blocker_inside_a_region_is_reported_before_the_region_itself`,
+                    // which wrapped this pair in an `scf.for` and observed the
+                    // module LIFT at exit 0 with the barrier dropped.
+                    if (*p).0 == view.0 && !in_loop {
                         return false;
                     }
                     if assume_disjoint_args {
@@ -366,8 +427,12 @@ fn barrier_blocker(
             }
             // A region could hide either hazard, so recurse rather than
             // certify a function by its top level alone.
+            //
+            // `For` sets `in_loop` for the whole subtree: a loop anywhere above
+            // a store/load pair is enough to make it loop-carried, and nesting
+            // does not undo that.
             PtoOp::For { body, .. } => {
-                if let Some(why) = barrier_blocker(body, windows) {
+                if let Some(why) = barrier_blocker_scoped(body, windows, true) {
                     return Some(why);
                 }
             }
@@ -376,10 +441,12 @@ fn barrier_blocker(
                 else_body,
                 ..
             } => {
-                if let Some(why) = barrier_blocker(then_body, windows) {
+                if let Some(why) = barrier_blocker_scoped(then_body, windows, in_loop) {
                     return Some(why);
                 }
-                if let Some(why) = barrier_blocker(else_body.as_deref().unwrap_or(&[]), windows) {
+                if let Some(why) =
+                    barrier_blocker_scoped(else_body.as_deref().unwrap_or(&[]), windows, in_loop)
+                {
                     return Some(why);
                 }
             }
@@ -390,6 +457,36 @@ fn barrier_blocker(
 }
 
 /// `(output, inputs)` for the ops that can name one tile twice.
+///
+/// DEAD as of 2026-11-12 -- nothing calls this, and nothing has since the
+/// initial commit (`git log -S in_place_operands` finds only `31e6dac7a`).
+/// It is kept, with this note, rather than deleted, because the table is
+/// correct and it names a hazard that is live but currently handled elsewhere.
+///
+/// The hazard: an op whose `dst` is also one of its own inputs, e.g.
+/// `pto.tmul ins(%pto2, %pto2) outs(%pto2)`. The barrier check has to know
+/// which ops can do that before it can ask whether a tile is reloaded after
+/// being written.
+///
+/// Why it is not wired in: the barrier drop is decided from the artifact's
+/// `pto.tload`/`pto.tstore` lines, not from an op's operand aliasing, so this
+/// table never became the input to that decision. Two facts keep that safe,
+/// and both are asserted in `tests/barrier.rs`:
+///
+///   * `an_in_place_write_no_longer_blocks_the_barrier_drop` -- an in-place
+///     write lifts to a *self-reading shadowed binding*
+///     (`let t16 = tile_mul_f32::<1, 4096>(t16, t5);`). The value graph that
+///     carries the ordering is the Rust binding itself, so nothing needs to
+///     consult this table.
+///   * the clause that once made an in-place write a blocker was RETIRED as
+///     false on 2026-11-09; the four `barriered_{e,f,g,k}.pto` artifacts all
+///     lift with no barrier call, which is the standing regression guard.
+///
+/// If a future change makes the barrier check operand-aware, this is the
+/// table it should use -- and the six `unreachable pattern` warnings that
+/// accumulated in the emitters are a reminder of how quietly a shadowed
+/// alternative to a table like this can take over.
+#[allow(dead_code)] // Kept deliberately; see the doc comment above.
 fn in_place_operands(op: &PtoOp) -> Option<(Ssa, Vec<Ssa>)> {
     Some(match op {
         PtoOp::BinOp { dst, a, b, .. } => (dst.clone(), vec![a.clone(), b.clone()]),
@@ -459,6 +556,9 @@ fn tile_suffix(dt: DType) -> Result<&'static str, String> {
 /// `tests/emitted_names_resolve.rs` checks every row against `tile_std`'s
 /// source, so this going stale is a test failure rather than a compile error
 /// in generated code.
+///
+/// [`WRAPPER_TABLE_KNOWN_GAP`] is the second direction of that audit -- how many
+/// top-level wrappers `tile_std` exports that this table does NOT name.
 pub const WRAPPERS: &[(&str, &[&str])] = &[
     ("add", &["f32", "f16", "i16"]),
     ("sub", &["f32"]),
@@ -474,6 +574,15 @@ pub const WRAPPERS: &[(&str, &[&str])] = &[
     ("softmax", &["f32", "f16"]),
     ("load", &["f32", "f16", "i8"]),
     ("store", &["f32", "f16", "i8"]),
+    // The non-adjacent-view forms, `tile_load_strided_<dt>` and its store
+    // mirror. `f32` since 2026-11-13; `i8` added the same day for
+    // `quant_i8_v41_8x5120.pto`, whose `8x1280` i8 window sits in a parent
+    // whose rows are 5120 apart. `f16` is deliberately absent: `tile_std`
+    // exports no strided f16 wrapper, and listing a dtype the crate does not
+    // export would emit a call that cannot compile -- the failure this table
+    // exists to prevent.
+    ("load_strided", &["f32", "i8"]),
+    ("store_strided", &["f32", "i8"]),
     ("transpose", &["f32"]),
     ("rms_norm", &["f32"]),
     ("col_expand", &["f32"]),
@@ -484,12 +593,18 @@ pub const WRAPPERS: &[(&str, &[&str])] = &[
     ("scale", &["f32", "i16"]),
     ("copy", &["f32", "i16"]),
     ("adds", &["f32", "i16"]),
-    ("maxs", &["f32", "i16"]),
+    // `maxs`/`ands`/`shls`/`shrs` are i16-ONLY in `tile_std`. They were listed
+    // here as i8 (and `maxs` also f32) until 2026-11-12, which is the direction
+    // that emits code that cannot compile: `tile_ands_i8` and friends do not
+    // exist. The audit did not catch it because its dtype list omitted `i16` --
+    // so it never parsed `tile_ands_i16` either, and the stem looked unresolvable
+    // in both dtype sets at once. Widening the dtype list is what surfaced these.
+    ("maxs", &["i16"]),
     ("subs", &["f32"]),
     ("row_expand", &["f32"]),
-    ("ands", &["i8", "i16"]),
-    ("shls", &["i8", "i16"]),
-    ("shrs", &["i8", "i16"]),
+    ("ands", &["i16"]),
+    ("shls", &["i16"]),
+    ("shrs", &["i16"]),
     ("row_expand_sub", &["f32"]),
     ("row_expand_div", &["f32"]),
     ("row_expand_mul", &["f32"]),
@@ -500,6 +615,35 @@ pub const WRAPPERS: &[(&str, &[&str])] = &[
     ("block_expand_div", &["f32"]),
     ("block_expand_mul", &["f32"]),
 ];
+
+/// How many top-level `tile_<stem>_<dtype>` wrappers `tile_std` exports that
+/// [`WRAPPERS`] does NOT name -- the omission half of the audit whose overclaim
+/// half is asserted to be exactly zero.
+///
+/// This is a single number rather than a list on purpose. The overclaim direction
+/// fails loudly (`tests/unmodelled_ops.rs` names every stem it cannot resolve),
+/// because naming a wrapper `tile_std` does not export emits code that cannot
+/// compile. The omission direction is the COST of being safe, and a cost that
+/// only ever shrinks should be pinned so that it cannot grow quietly: if
+/// `tile_std` gains a wrapper nobody told the lift about, this equality breaks and
+/// the reader is asked whether the table should name it.
+///
+/// MEASURED 2026-11-12 as **62** over `tile_std/src/tile.rs` (99 exported stems,
+/// 37 named here); **60 since 2026-11-13**, when `load_strided` and
+/// `store_strided` were named so the non-adjacent-view path could use them.
+/// Two things to know if this number moves:
+///
+/// * It was 53 when the audit was written and the constant was never actually
+///   defined in the crate -- `tests/unmodelled_ops.rs` referenced
+///   `ptoas_rs::WRAPPER_TABLE_KNOWN_GAP` and the whole test file failed to
+///   COMPILE, which no gate noticed because no gate builds `ptoas_rs`. The 53 was
+///   stale in the meantime; re-measure, do not restore 53.
+/// * Lowering it is a deliberate edit with a verified signature behind it. A stem
+///   being a top-level `pub fn` is NOT sufficient: the arm must pass the operands
+///   that function takes, in its order, and several of the 62 take operands the
+///   composed `tile_<stem>_<dtype>(src)` call does not supply. A name that exists
+///   with a mismatched signature is worse than an absent one, because it compiles.
+pub const WRAPPER_TABLE_KNOWN_GAP: usize = 60;
 
 /// `tile_<stem>_<dtype>` when `tile_std` exports it, else a refusal that names
 /// the composed name and the dtypes that would have worked.
@@ -519,6 +663,43 @@ fn wrapper(stem: &str, dt: DType, pto_op: &str) -> Result<String, String> {
         None => Err(format!(
             "`{pto_op}` would lift to `tile_{stem}_{dts}`, and tile_std exports \
              no `tile_{stem}_*` wrapper at any dtype",
+        )),
+    }
+}
+
+/// `tile_<stem>_strided_<dtype>` -- the three-const form of [`wrapper`].
+///
+/// A separate resolver rather than a `strided: bool` on `wrapper`, because the
+/// NAME is constructed differently (`tile_load_strided_f32`, not
+/// `tile_strided_load_f32`), so folding them into one would mean string surgery
+/// on a name whose shape the table does not describe.
+///
+/// It still goes through [`WRAPPERS`], for the reason that table exists: a name
+/// `tile_std` does not export emits code that cannot compile, and the audit in
+/// `tests/unmodelled_ops.rs` should see this stem like any other. The stem
+/// looked up is `load_strided` / `store_strided`, which is the table's own
+/// naming -- `tile_{load_strided}_{f32}` composes to exactly the exported
+/// `tile_load_strided_f32`, so the composed-name invariant holds.
+///
+/// MEASURED 2026-11-13 against `tile_std/src/tile.rs`: only `f32` is exported
+/// for both directions (`tile_load_strided_f32` at :1735, its store mirror at
+/// :1754), so any other dtype refuses here rather than emitting a missing
+/// symbol.
+fn wrapper_strided(stem: &str, dt: DType, pto_op: &str) -> Result<String, String> {
+    let dts = tile_suffix(dt)?;
+    let table_stem = format!("{stem}_strided");
+    match WRAPPERS.iter().find(|(s, _)| *s == table_stem) {
+        Some((_, ok)) if ok.contains(&dts) => Ok(format!("tile_{table_stem}_{dts}")),
+        Some((_, ok)) => Err(format!(
+            "`{pto_op}` on a non-adjacent view at dtype `{}` would lift to \
+             `tile_{table_stem}_{dts}`, which tile_std does not export; it has \
+             `tile_{table_stem}_*` for {ok:?} only",
+            dt.pto_spelling(),
+        )),
+        None => Err(format!(
+            "`{pto_op}` on a non-adjacent view would lift to \
+             `tile_{table_stem}_{dts}`, and tile_std exports no \
+             `tile_{table_stem}_*` wrapper at any dtype",
         )),
     }
 }
@@ -815,6 +996,34 @@ fn emit_op(
             let d = fresh(names, dst);
             writeln!(out, "    let {d} = {l} + {r};").unwrap();
         }
+        PtoOp::CeilDivSi { dst, lhs, rhs } => {
+            // Scalar integer ceiling division: a runtime loop bound, plain Rust.
+            //
+            // `(a + b - 1) / b` is the ceiling only for non-negative operands,
+            // so it is refused on anything else rather than silently truncated.
+            // Both operands here come from `fptosi`/`index_cast` of a tensor
+            // dimension and a block width, but that is a fact about the input
+            // artifact, not a guarantee the emitter can see, and the whole point
+            // of this arm is to stop being wrong about scalar arithmetic.
+            let l = match resolve(consts, &lhs.0) {
+                Some(v) => v.to_string(),
+                None => lookup(names, lhs)?,
+            };
+            let r = match resolve(consts, &rhs.0) {
+                Some(v) => v.to_string(),
+                None => lookup(names, rhs)?,
+            };
+            if let Ok(divisor) = r.parse::<i64>() {
+                if divisor <= 0 {
+                    return Err(format!(
+                        "`arith.ceildivsi` divides by `{r}`, and ceiling division is only \
+                         defined here for a positive divisor"
+                    ));
+                }
+            }
+            let d = fresh(names, dst);
+            writeln!(out, "    let {d} = ({l} + {r} - 1) / {r};").unwrap();
+        }
         PtoOp::GetVal { dst, src, idx } => {
             let sh = shape_of(shapes, src)?;
             let s_n = lookup(names, src)?;
@@ -837,6 +1046,55 @@ fn emit_op(
             // The only consumer is an element index (a window offset or a
             // loop bound), where the pointer arithmetic is `usize`.
             writeln!(out, "    let {d} = {s_n} as usize;").unwrap();
+        }
+        PtoOp::CmpF { dst, pred, lhs, rhs } => {
+            // Scalar float comparison. The predicate is mapped explicitly and an
+            // unknown one is refused: defaulting to `>` would turn an `olt` into
+            // its opposite and pick the wrong argmax winner without any error.
+            let op = match pred.as_str() {
+                "ogt" => ">",
+                "oge" => ">=",
+                "olt" => "<",
+                "ole" => "<=",
+                "oeq" => "==",
+                "one" => "!=",
+                other => {
+                    return Err(format!(
+                        "`arith.cmpf {other}` has no Rust operator in this lift"
+                    ))
+                }
+            };
+            let l = lookup(names, lhs)?;
+            let r = lookup(names, rhs)?;
+            let d = fresh(names, dst);
+            writeln!(out, "    let {d} = {l} {op} {r};").unwrap();
+        }
+        PtoOp::Select { dst, cond, tval, fval } => {
+            // Scalar select. Both arms are already-bound Rust values, so the
+            // result type follows from them and needs no dtype here.
+            let c = lookup(names, cond)?;
+            let t = lookup(names, tval)?;
+            let f = lookup(names, fval)?;
+            let d = fresh(names, dst);
+            writeln!(out, "    let {d} = if {c} {{ {t} }} else {{ {f} }};").unwrap();
+        }
+        PtoOp::SetVal { tile, idx, val } => {
+            // The write half of the `tgetval` pair. Only
+            // `__tile_set_value_f32(buf, idx, value)` exists in the tile API --
+            // there is no i32 set-value intrinsic and no `tile_setval_*`
+            // wrapper -- so this cannot be emitted as written for the argmax
+            // tail, whose destination is an i32 block-winner tile. Refusing is
+            // the honest answer: naming a symbol that does not exist would
+            // produce Rust that fails at link time, and the gate in
+            // `tests/emitted_names_resolve.rs` cannot see plain (non-generic)
+            // raw-extern calls, so nothing downstream would catch it.
+            let _ = (tile, idx, val);
+            return Err(
+                "`pto.tsetval` over an i32 tile has no tile-API symbol to lower to: \
+                 `__tile_set_value_f32` is f32-only and no i32 set-value intrinsic \
+                 exists"
+                    .to_string(),
+            );
         }
         PtoOp::Tci { dst, start } => {
             let sh = shape_of(shapes, dst)?;
@@ -1394,6 +1652,43 @@ fn emit_op(
             let sh = shape_of(shapes, tile)?;
             let view_n = lookup(names, view)?;
             let tile_n = lookup(names, tile)?;
+            // A view whose rows are NOT adjacent needs the strided wrapper:
+            // `tile_load_f32` would read `rows * cols` CONTIGUOUS elements and
+            // run past the end of every row but the first. `windows.rs` already
+            // resolved this view's geometry and carries `(cols, row_stride)` in
+            // `Window::strided`; until 2026-11-13 this arm ignored it, so a
+            // multi-row window lifted as a single flat row.
+            //
+            // The wrapper takes ONE `COLS`, so the window's column extent and
+            // the tile's must agree. Two candidates with no ground to pick
+            // between them is a refusal, not a guess: picking the tile's would
+            // read the wrong elements and picking the window's would store a
+            // shape the rest of the function does not expect.
+            let strided = match windows.get(view) {
+                Some(Ok(w)) => w.strided,
+                _ => None,
+            };
+            if let Some((w_cols, row_stride)) = strided {
+                if w_cols != i64::from(sh.cols) {
+                    return Err(format!(
+                        "`{view_n}` is a multi-row window spanning {w_cols} column(s) while the \
+                         tile `{tile_n}` it loads into has {}; the strided wrapper takes one COLS \
+                         for both, and nothing here can pick between them",
+                        sh.cols
+                    ));
+                }
+                writeln!(
+                    out,
+                    "    let {tile_n} = {f}::<{r}, {c}, {s}>({view_n} as *const {scalar});",
+                    f = wrapper_strided("load", sh.dtype, "pto.tload")?,
+                    r = sh.rows,
+                    c = sh.cols,
+                    s = row_stride,
+                    scalar = sh.dtype.rust_scalar(),
+                )
+                .unwrap();
+                return Ok(());
+            }
             // Re-bind the tile name to the loaded Tile value.
             writeln!(
                 out,
@@ -1418,6 +1713,35 @@ fn emit_op(
             // `expected Tile<8, _, _>, found Tile<1, _, _>` (E0308), measured
             // 2026-11-09 on glm_5_3/proj_dense_down_glm53_1x4096. Identical for
             // every unpadded tile, where v_rows/v_cols == rows/cols.
+            // A strided OUTPUT view needs the mirror wrapper, for the same
+            // reason and with the same one-COLS agreement rule as the load
+            // above: `tile_store_f32` would write `v_rows * v_cols` contiguous
+            // elements and clobber the parent's other rows.
+            let strided = match windows.get(view) {
+                Some(Ok(w)) => w.strided,
+                _ => None,
+            };
+            if let Some((w_cols, row_stride)) = strided {
+                if w_cols != i64::from(sh.v_cols) {
+                    return Err(format!(
+                        "`{view_n}` is a multi-row window spanning {w_cols} column(s) while the \
+                         tile `{tile_n}` stored into it has {}; the strided wrapper takes one \
+                         COLS for both, and nothing here can pick between them",
+                        sh.v_cols
+                    ));
+                }
+                writeln!(
+                    out,
+                    "    {f}::<{r}, {c}, {s}>({view_n} as *mut {scalar}, {tile_n});",
+                    f = wrapper_strided("store", sh.dtype, "pto.tstore")?,
+                    r = sh.v_rows,
+                    c = sh.v_cols,
+                    s = row_stride,
+                    scalar = sh.dtype.rust_scalar(),
+                )
+                .unwrap();
+                return Ok(());
+            }
             writeln!(
                 out,
                 "    {f}::<{r}, {c}>({view_n} as *mut {scalar}, {tile_n});",
@@ -1497,6 +1821,34 @@ fn emit_op(
                 c = src_sh.cols,
             )
             .unwrap();
+        }
+        PtoOp::RowArgMax { dst, src, scratch } => {
+            // `pto.trowargmax` writes an i32 tile holding one block winner per
+            // block. The tile-API tier cannot express that, and this is NOT a
+            // missing-arm gap:
+            //
+            //   * `tile_argmax_f32` exists, but returns `Tile<ROWS, 1, u32>` --
+            //     one index per ROW, a u32 element type, and an R×1 shape. The
+            //     PTO destination is an i32 tile of width 8 (one slot per
+            //     BLOCK), so the shapes and the element types both disagree.
+            //   * `__tile_argmax_rows_i32` has the right element type, but its
+            //     signature takes GM pointers (`*mut i32`, `*const f32`) and it
+            //     is declared with no column-0 wrapper, so it is not reachable
+            //     from the safe tier this lift emits.
+            //
+            // Measured 2026-11-13 against `crates/tile_std/src/tile.rs`, both
+            // layers. Refusing keeps the refusal truthful; emitting
+            // `tile_argmax_f32` would compile only if the destination were
+            // silently reinterpreted as an R×1 u32 tile, which would change the
+            // result the caller reads back.
+            let _ = (dst, src, scratch);
+            return Err(
+                "`pto.trowargmax` has no tile-API lowering: `tile_argmax_f32` returns \
+                 an R×1 u32 tile while the PTO result is an i32 block-winner tile, and \
+                 the i32-typed `__tile_argmax_rows_i32` takes GM pointers with no safe \
+                 wrapper"
+                    .to_string(),
+            );
         }
         // Both row-expansions are refused, and this is NOT a dtype gap:
         // `tile_std` has no row-expand wrapper and no `__tile_row_expand_*`

@@ -27,8 +27,94 @@
 //! reconstructs every barrier. `mlir_to_pto.rs` says the opposite for one
 //! pattern, and `ptoas` is not on this machine. The rule needs no such claim --
 //! it asks only whether an ordering survives into the generated Rust.
+//!
+//! # The precondition this file used to sit behind, and how it was cleared
+//!
+//! Three tests below used to be RED on every run, and none of them for the
+//! reason its name suggests. Each perturbed the fixture in a way that broke the
+//! rms-norm FUSION pattern the fixture is built around
+//! (`tmul -> trowsum -> tmuls -> tadds -> tsqrt -> trecip -> trowexpand -> tmul`,
+//! `barriered_e.pto` lines 27-44). Once the pattern no longer fuses, the chain
+//! emits op by op and its `pto.tsqrt` (line 35) reaches the emitter as a
+//! standalone unary op -- where it is refused, because `tile_std` exports no
+//! `tile_sqrt_*` wrapper at any dtype.
+//!
+//! Measured 2026-11-12, by intervention rather than by reading: the baseline
+//! lifts (1552 bytes), and each of the three patched forms then refused with
+//! the SAME message --
+//! `` `pto.tsqrt` would lift to `tile_sqrt_f32`, and tile_std exports no
+//! `tile_sqrt_*` wrapper at any dtype ``. Deleting that one `pto.tsqrt` line
+//! exposes the NEXT one instead --
+//! `` `pto.trecip` would lift to `tile_recip_f32`, and tile_std exports no
+//! `tile_recip_*` wrapper at any dtype ``. So this is a TWO-wrapper gap.
+//!
+//! CLEARED THE SAME DAY, and the fix was not to add wrappers. Two distinct
+//! causes sat behind the shared symptom:
+//!
+//!   * `a_load_after_a_store_blocks_the_barrier_drop` and
+//!     `barrier_in_a_region_is_still_decided_by_the_function` were asking real
+//!     questions whose PERTURBATIONS were wrong. Both injected their op into
+//!     the middle of the fused chain -- and `fuse::try_rms_norm` matches its
+//!     eight ops by exact index (`ops[i + 1]`, `ops[i + 2]`, ...), so any
+//!     insertion breaks the match. Re-anchored on the artifact's store, which
+//!     sits AFTER the chain, both now reach the refusal they were written for.
+//!     No assertion was relaxed.
+//!
+//!   * `a_blocker_inside_a_region_is_reported_before_the_region_itself` was
+//!     asking a real question and found a REAL DEFECT. Its loop-wrapped
+//!     store-then-reload LIFTED, dropping the barrier. `barrier_blocker`'s
+//!     same-view store/load exemption is sound only for straight-line code: the
+//!     recursion rebuilds its `stored` vector per region, so a loop-CARRIED
+//!     dependency (iteration N+1's load reading iteration N's store) was
+//!     indistinguishable from a program-ordered one. Fixed in `emitter.rs` by
+//!     threading an `in_loop` flag through the region recursion, so the
+//!     exemption applies only outside loops.
+//!
+//! A third false premise is worth recording, because it was the reason a test
+//! passed for the wrong reason: this file asserted that an `scf.for` body
+//! refuses. It does not -- it linearizes to `while lv_r < 1 { ... }`. The
+//! region form that genuinely refuses is `scf.if` (`the tile-API lift has no
+//! conditional form`), and that is what
+//! `barrier_in_a_region_is_still_decided_by_the_function` now uses.
+//!
+//! The wrappers remain deliberately NOT added: `tile_std` is excluded from this
+//! workspace (nightly-only `#![no_core]`), so a wrapper added there cannot be
+//! compiled, let alone proven to lower to a device result, and a
+//! claimed-and-unproven capability is exactly what the campaign's anti-gaming
+//! rule forbids. `assert_not_wrapper_gap` below stays in place so the gap can
+//! never silently stand in for a barrier answer again.
+//!
+//! One measurement note that cost a detour: the multi-line `reload` literal
+//! that this file used to build looked like it should inject a
+//! backslash-continued line, but Rust's `\`-newline elision collapses it to a
+//! SINGLE well-formed PTO line. Reconstructing that string with a literal
+//! backslash instead produces malformed PTO and a different refusal
+//! (`malformed ins/outs in pto.tload`), which is not this test's mechanism.
+//! Confirm a perturbation parses the way the test builds it before drawing a
+//! conclusion from it.
 
 use ptoas_rs::convert_pto_to_rust;
+
+/// Fail loudly, and by name, when a refusal is the `sqrt`/`recip` wrapper gap
+/// rather than the barrier question the calling test meant to ask.
+///
+/// This is a precondition check, not an expectation: it asserts nothing about
+/// what the lift SHOULD do. It only refuses to let a missing `tile_std` wrapper
+/// masquerade as a barrier result -- which is how three tests in this file were
+/// failing silently on every run before 2026-11-12, before their perturbations
+/// were re-anchored off the fused chain (see the module header).
+fn assert_not_wrapper_gap(err: &str) {
+    for stem in ["tile_sqrt_", "tile_recip_"] {
+        assert!(
+            !err.contains(stem),
+            "this refusal is the tile_std wrapper gap (`{stem}`), NOT the barrier \
+             question this test asks. The perturbation broke the fixture's rms-norm \
+             fusion, so `pto.tsqrt`/`pto.trecip` reached the emitter standalone. See \
+             the module header; the wrappers cannot be added from here. Refusal was: \
+             {err}"
+        );
+    }
+}
 
 /// Fixtures live beside this test rather than at repository-root-relative
 /// paths. The ported version read four separate trees of the repository these
@@ -207,18 +293,44 @@ fn a_load_after_a_store_blocks_the_barrier_drop() {
     assert!(convert_pto_to_rust(&src).is_ok(), "baseline must lift");
 
     // Re-load the output view after storing to it. `%pto19` is the output
-    // partition view and `%pto9` a spare 1x2048 tile, so the shapes differ --
-    // which does not matter here, because the refusal must happen before any
-    // shape check on the load.
-    let reload = "    pto.tload ins(%pto19 : !pto.partition_tensor_view<1x4096xf32>) \
-                  outs(%pto15 : !pto.tile_buf<loc=vec, dtype=f32, rows=1, cols=4096, \
-                  v_row=1, v_col=4096, blayout=row_major, slayout=none_box, fractal=512, \
-                  pad=0>)\n    return";
-    let patched = src.replace("    return", reload);
+    // partition view and `%pto15` a spare tile, so the shapes differ -- which
+    // does not matter here, because the refusal must happen before any shape
+    // check on the load.
+    //
+    // The fixture's OWN store is repeated ahead of the reload. That is not
+    // decoration: `fuse::try_rms_norm` matches its eight ops by exact index
+    // (`ops[i + 1]`, `ops[i + 2]`, ...), so inserting anything into the middle
+    // of the chain breaks the match, the chain emits op by op, and `pto.tsqrt`
+    // reaches the emitter standalone -- where it is refused for the unrelated
+    // `tile_sqrt_*` wrapper gap recorded in the module header. Appending the
+    // store AFTER the chain leaves the fusion intact and asks the barrier
+    // question this test is actually about. Measured 2026-11-12: with only the
+    // reload, the refusal is the wrapper gap; with the store repeated first, it
+    // is the real `pto.tload`/`pto.tstore` message.
+    let store = src
+        .lines()
+        .find(|l| l.contains("pto.tstore"))
+        .expect("the fixture stores")
+        .trim()
+        .to_string();
+    let load = src
+        .lines()
+        .find(|l| l.contains("pto.tload ins(%pto1 "))
+        .expect("the artifact loads through an input partition view")
+        .trim()
+        .to_string();
+    let reload = load.replace("ins(%pto1 ", "ins(%pto19 ");
+    assert_ne!(reload, load, "the load perturbation did not apply");
+
+    let patched = src.replace(
+        "    return",
+        &format!("    {store}\n    {reload}\n    return"),
+    );
     assert_ne!(patched, src, "the perturbation did not apply");
 
     let err = convert_pto_to_rust(&patched)
         .expect_err("a load after a store must block the barrier drop");
+    assert_not_wrapper_gap(&err);
     assert!(
         err.contains("pto.tload") && err.contains("pto.tstore"),
         "the refusal does not name the store/load pair: {err}"
@@ -291,6 +403,7 @@ fn a_blocker_inside_a_region_is_reported_before_the_region_itself() {
     assert_ne!(patched, src, "the perturbation did not apply");
 
     let err = convert_pto_to_rust(&patched).expect_err("neither form of this lifts");
+    assert_not_wrapper_gap(&err);
     assert!(
         err.contains("%pto19") && err.contains("pto.tstore"),
         "the store-then-load inside the `scf.for` was not found -- the blocker did \
@@ -300,34 +413,40 @@ fn a_blocker_inside_a_region_is_reported_before_the_region_itself() {
 
 /// The decision is made per FUNCTION, and a region cannot hide a blocker.
 ///
-/// `barrier_blocker` recurses into `scf.for` and `scf.if` bodies. Both region
-/// arms refuse before emitting a body today, so this is the test that keeps
-/// the recursion honest if either ever starts emitting one -- and it is why
-/// the op emitter's own `Barrier` arm is documented as unreachable rather than
-/// deleted.
+/// `barrier_blocker` recurses into `scf.for` and `scf.if` bodies, so a blocker
+/// nested in a region still refuses the whole function.
+///
+/// RETARGETED 2026-11-12 to `scf.if`, and the premise it used to rest on is
+/// worth recording because it was false. This test wrapped a chain op in
+/// `scf.for` and asserted the refusal named the region. But an `scf.for` body
+/// IS lifted -- it linearizes to `while lv_r < 1 { ... }` -- so there is no
+/// region refusal to observe, and the assertion was passing only because the
+/// wrapped op broke rms-norm fusion and the resulting standalone `pto.tsqrt`
+/// was refused for the `tile_sqrt_*` wrapper gap instead. An `scf.if` is the
+/// region form that genuinely refuses (`the tile-API lift has no conditional
+/// form`), so it is what this test uses now. What has NOT changed: the point is
+/// still that the refusal names the region rather than silently certifying a
+/// body the decision never looked at.
 #[test]
 fn barrier_in_a_region_is_still_decided_by_the_function() {
     let src = read("barriered_e.pto");
-    // Wrap the whole chain's opening square in a loop, keeping it in place by
-    // reusing a constant the artifact already defines for the bounds.
-    let sq = src
+    // Wrap the artifact's store in a conditional. The store sits AFTER the
+    // rms-norm chain, so fusion is untouched: `fuse::try_rms_norm` matches its
+    // eight ops by exact index, and wrapping an op INSIDE the chain would
+    // de-fuse it and expose the unrelated wrapper gap instead.
+    let store = src
         .lines()
-        .find(|l| l.contains("pto.tmul ins(%pto2, %pto2"))
-        .expect("the artifact has the opening square")
+        .find(|l| l.contains("pto.tstore ins(%pto17"))
+        .expect("the artifact has one store")
         .to_string();
-    let wrapped = format!(
-        "    scf.for %r = %c0 to %c1 step %c1 {{\n    {}\n    }}",
-        sq.trim()
-    );
-    let patched = src.replace(&sq, &wrapped);
+    let wrapped = format!("    scf.if %c0 {{\n    {}\n    }}", store.trim());
+    let patched = src.replace(&store, &wrapped);
     assert_ne!(patched, src, "the perturbation did not apply");
 
-    // The loop itself is refused, which is the point: the refusal names the
-    // region rather than a barrier, so the barrier decision did not
-    // accidentally certify a function whose body it never looked at.
-    let err = convert_pto_to_rust(&patched).expect_err("an scf.for body is not lifted");
+    let err = convert_pto_to_rust(&patched).expect_err("an scf.if body is not lifted");
+    assert_not_wrapper_gap(&err);
     assert!(
-        err.contains("scf.for"),
+        err.contains("scf.if"),
         "expected the region refusal, got: {err}"
     );
 }

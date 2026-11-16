@@ -1,24 +1,24 @@
 {
   "campaign_id": "pto-models-rolling",
-  "goal": "Every declared kernel of DeepSeek V4.1, GLM 5.3 and Kimi K3 rewritten through the rspto codegen and proven on device; the floor is re-earned every cycle and never closes. Measured 2026-11-10: C_m 70/72 = 97.2%, floor ratcheted, only the i8 pair open.",
+  "goal": "Every declared kernel of DeepSeek V4.1, GLM 5.3 and Kimi K3 rewritten through the rspto codegen and proven on device; the floor is re-earned every cycle and never closes. Measured 2026-11-11: C_m 72/72 = 100%, C_b 72/72 (corrected 2026-11-16); the i8 pair landed on device.",
   "interrupt": null,
   "kpis": {
-    "C": "70/72",
-    "C_b": "35/72",
-    "C_s": "71/72",
-    "L": "71/72",
+    "C": "72/72",
+    "C_b": "72/72",
+    "C_s": "72/72",
+    "L": "72/72",
     "T": "72/72"
   },
-  "kpis_note": "mx4pk banked against the engine mxfp4_repack::matvec_ref port (ORACLE 59), backward_rel 1.455e-07; problems=0",
+  "kpis_note": "C_m headline reached 72/72 = 1.0 device-verified; C_b 72/72 (100%), C_s/L/T 72/72. C_b corrected 2026-11-16: the earlier 68/72 was a reader artifact (first-record instead of last-record, and bare 'pass' vs 'PASS elements=...' prefix).",
   "loop": {
-    "condition": "keep going while C_m = 1.0 is unreached; every remaining kernel is owner-gated or DSL-gated",
-    "iteration": 154,
-    "next_action": "1x i8 stays open by owner decision (no withdrawal). 16x waits on the owner-provided cross-core toolchain. Each round: re-check for AscendC::CrossCoreSetFlag/CrossCoreWaitFlag/SyncAll in the CANN headers and for a ptoas host runtime; when present, wire the two-core i8 arm (cube Fixpipe i32 to GM scratch + vector dequant) and bank it."
+    "condition": "C_m = 1.0 reached; C_b = 1.0 (corrected 2026-11-16, was reader artifact). Remaining: axis E (end-to-end throughput per model) and owner-gated i8 cross-core wiring",
+    "iteration": 168,
+    "next_action": "C_m (kernel count) closed at 72/72; C_b corrected to 72/72. Remaining: axis E (end-to-end decode throughput per model, C_m on the ratified definition). The 1x i8 stays open by owner decision and the 16x waits on the owner-provided cross-core toolchain; each round re-check for AscendC::CrossCoreSetFlag/CrossCoreWaitFlag/SyncAll in the CANN headers and for a ptoas host runtime."
   },
   "pause_class": null,
   "pause_need": null,
   "repo": "/Users/yijun/pypto-fork",
   "status": "running",
   "subgoals": [],
-  "updated": "2026-11-10T20:19:45Z"
+  "updated": "2026-11-12T18:33:52Z"
 }

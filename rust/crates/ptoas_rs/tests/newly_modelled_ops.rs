@@ -217,27 +217,27 @@ fn both_block_queries_keep_their_own_name() {
     );
 }
 
-/// Each op the lift cannot express is refused naming its own reason rather
-/// than a generic "unsupported".
+/// `pto.get_block_idx` NO LONGER refuses -- it lifts, and this test asserts the
+/// emitted symbol instead of the old refusal.
 ///
-/// `pto.barrier` used to be on this list, refused because
-/// `__tile_pipe_barrier` is outside the `tile_std::tile` glob. It is now
-/// DROPPED instead, and `tests/barrier.rs` carries the evidence and the two
-/// cases where dropping is still refused. The op moved from this test to
-/// `a_barrier_alone_now_lifts` below rather than being deleted from both.
+/// This test was `each_new_op_refuses_the_lift_for_its_own_reason`, and
+/// `pto.get_block_idx` was its last remaining case. A later round gave the op a
+/// real arm (`ast.rs`: `BlockQueryKind::Idx => "tile_std::get_block_idx"`), so
+/// `expect_err` began failing on a SUCCESS -- the test was no longer measuring
+/// what its name said. The case is moved here, not deleted, exactly as the
+/// previous version of this comment moved `pto.barrier` to
+/// `a_barrier_alone_now_lifts`: an op leaving a refusal list is a coverage
+/// event, and deleting the only test that mentioned it would erase the ledger
+/// entry rather than update it.
 #[test]
-fn each_new_op_refuses_the_lift_for_its_own_reason() {
-    for (body, must_name) in [(
-        "    %bq = \"pto.get_block_idx\"() : () -> i64",
-        "tile_std::get_block_idx",
-    )] {
-        let err = ptoas_rs::convert_pto_to_rust(&wrap(body))
-            .expect_err("these ops have no lift arm");
-        assert!(
-            err.contains(must_name),
-            "the refusal for `{body}` should name `{must_name}`: {err}"
-        );
-    }
+fn the_block_query_now_lifts_and_names_the_stdlib_symbol() {
+    let body = "    %bq = \"pto.get_block_idx\"() : () -> i64";
+    let rust = ptoas_rs::convert_pto_to_rust(&wrap(body))
+        .unwrap_or_else(|e| panic!("`pto.get_block_idx` has a lift arm now: {e}"));
+    assert!(
+        rust.contains("tile_std::get_block_idx"),
+        "the lift must reach the stdlib symbol, not a local stub: {rust}"
+    );
 
     // The two with hardware reasons name the hardware, not a missing function.
     let err = ptoas_rs::convert_pto_to_rust(&wrap(&format!(

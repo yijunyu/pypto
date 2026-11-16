@@ -1,0 +1,19 @@
+// DeepSeek V4.1 rope in the HALVES formulation (4 GM args: x, cos, sin, out).
+// 8 rows × 64 cols.  The __tile_rope_halves_f32 intrinsic splits each row's
+// 64 elements into two 32-element halves and applies the rotation:
+//
+//   out[r, 0..32)  = x[r, 0..32) * cos[r, :] - x[r, 32..64) * sin[r, :]
+//   out[r, 32..64) = x[r, 32..64) * cos[r, :] + x[r, 0..32) * sin[r, :]
+//
+// Replaces the two-arg __tile_rope_f32 stub (rope_v41_8x64.tile), which could
+// not express the rotation at nonzero position because PTO lacks sin/cos/pow.
+// The host pre-computes cos(pos*freq) and sin(pos*freq) tables as 8×32 f32
+// buffers and passes them as GM pointers.
+module {
+  llvm.func @v41_rope_halves_8x64(%arg0: !llvm.ptr<1>, %arg1: !llvm.ptr<1>, %arg2: !llvm.ptr<1>, %arg3: !llvm.ptr<1>) attributes {hacc.entry} {
+    %r = llvm.mlir.constant(8 : i32) : i32
+    %cl = llvm.mlir.constant(64 : i32) : i32
+    llvm.call @__tile_rope_halves_f32(%arg0, %arg1, %arg2, %arg3, %r, %cl) : (!llvm.ptr<1>, !llvm.ptr<1>, !llvm.ptr<1>, !llvm.ptr<1>, i32, i32) -> ()
+    llvm.return
+  }
+}

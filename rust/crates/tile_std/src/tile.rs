@@ -1038,6 +1038,40 @@ extern "C" {
         row_stride: u32,
     ) -> u32;
 
+    /// Store a `rows x cols` i8 tile into a view whose rows are `row_stride`
+    /// elements apart.
+    ///
+    /// The i8 mirror of `__tile_store_strided_f32`, added 2026-11-13. The one
+    /// caller that needs it is `quant_i8_v41_8x5120.pto`, which stores an
+    /// `8x1280` i8 window into a parent whose rows are 5120 apart. Before this
+    /// existed the lift emitted the CONTIGUOUS `__tile_store_i8`, which writes
+    /// `rows * cols` adjacent elements -- 8x1280 = 10240 i8 into a buffer whose
+    /// rows are 5120 apart, so it overwrote roughly 16 KiB of sibling rows it
+    /// did not own. Refusing was correct; this is the wrapper that makes the
+    /// store expressible.
+    pub fn __tile_store_strided_i8(
+        gm: *mut i8,
+        tile: u32,
+        rows: u32,
+        cols: u32,
+        row_stride: u32,
+    );
+
+    /// Load a `rows x cols` i8 tile whose rows are `row_stride` elements
+    /// apart, rather than `cols` apart as `__tile_load_i8` assumes.
+    ///
+    /// Added with its store mirror above and for symmetry: no corpus artifact
+    /// loads a strided i8 view yet, so this half is currently UNEXERCISED. It
+    /// is declared so that the load and store forms are not asymmetric -- a
+    /// future i8 strided load refusals would otherwise have to distinguish
+    /// "the geometry is inexpressible" from "only one direction was wired".
+    pub fn __tile_load_strided_i8(
+        gm: *const i8,
+        rows: u32,
+        cols: u32,
+        row_stride: u32,
+    ) -> u32;
+
     /// Element-wise absolute value.
     pub fn __tile_abs_f32(dst: u32, src: u32, rows: u32, cols: u32) -> u32;
 
@@ -1770,6 +1804,52 @@ pub fn tile_store_f32<const ROWS: usize, const COLS: usize>(
     tile: Tile<ROWS, COLS, f32>,
 ) {
     unsafe { __tile_store_f32(gm, tile.buf_id, ROWS as u32, COLS as u32) };
+}
+
+/// Store an i8 tile into a view whose rows are `ROW_STRIDE` elements apart.
+///
+/// The i8 mirror of `tile_store_strided_f32`, added 2026-11-13 for
+/// `quant_i8_v41_8x5120.pto`: an `8x1280` window of a parent whose rows are
+/// 5120 apart. See `__tile_store_strided_i8` for what the contiguous form got
+/// wrong.
+///
+/// The tile payload type is `u32`, not `i8`, and that is not a typo: an i8
+/// tile is u32-backed at the handle layer, exactly as `tile_store_i8` declares
+/// it (:2673). Writing `Tile<ROWS, COLS, i8>` here compiles this crate and
+/// then fails the CALLER, because `tile_quantize_f32_i8_tile_scale` returns
+/// `Tile<ROWS, COLS, u32>` -- an E0308 in the generated kernel, which is how
+/// this was found.
+///
+/// # Safety
+/// `gm` must address `(ROWS - 1) * ROW_STRIDE + COLS` writable i8 values.
+#[inline(always)]
+pub fn tile_store_strided_i8<const ROWS: usize, const COLS: usize, const ROW_STRIDE: usize>(
+    gm: *mut i8,
+    tile: Tile<ROWS, COLS, u32>,
+) {
+    unsafe {
+        __tile_store_strided_i8(gm, tile.buf_id, ROWS as u32, COLS as u32, ROW_STRIDE as u32)
+    };
+}
+
+/// Load an i8 tile whose rows are `ROW_STRIDE` elements apart.
+///
+/// Added with its store mirror above. Currently UNEXERCISED: no corpus
+/// artifact loads a strided i8 view. See `__tile_load_strided_i8`.
+///
+/// Payload type `u32` for the same reason as its store mirror.
+///
+/// # Safety
+/// `gm` must address `(ROWS - 1) * ROW_STRIDE + COLS` readable i8 values.
+#[inline(always)]
+pub fn tile_load_strided_i8<const ROWS: usize, const COLS: usize, const ROW_STRIDE: usize>(
+    gm: *const i8,
+) -> Tile<ROWS, COLS, u32> {
+    let buf_id = unsafe { __tile_load_strided_i8(gm, ROWS as u32, COLS as u32, ROW_STRIDE as u32) };
+    Tile {
+        buf_id,
+        _phantom: PhantomData,
+    }
 }
 
 /// Element-wise add two f32 tiles, producing a new tile.

@@ -532,6 +532,17 @@ pub enum PtoOp {
         lhs: Ssa,
         rhs: Ssa,
     },
+    /// `%dst = arith.ceildivsi %lhs, %rhs : i32`
+    ///
+    /// Scalar integer ceiling division. It reaches the emitter as the bound of
+    /// a runtime-sized loop (`attention_decode_k3_1x128.pto` divides the decoded
+    /// S by the 16-element flash block), so it is index arithmetic, not a tile
+    /// compute.
+    CeilDivSi {
+        dst: Ssa,
+        lhs: Ssa,
+        rhs: Ssa,
+    },
     /// `%dst = "pto.tgetval"(%tile, %idx) : (...) -> f32`
     GetVal {
         dst: Ssa,
@@ -542,6 +553,50 @@ pub enum PtoOp {
     FpToSi {
         dst: Ssa,
         src: Ssa,
+    },
+    /// `%dst = arith.cmpf ogt, %lhs, %rhs : f32`
+    ///
+    /// Scalar float comparison, the predicate half of an argmax's cross-block
+    /// pick. `pred` is kept verbatim (`ogt`/`olt`/…) rather than normalised to a
+    /// bool, because the emitter has to choose a different Rust operator per
+    /// predicate and guessing one would silently invert a comparison.
+    CmpF {
+        dst: Ssa,
+        pred: String,
+        lhs: Ssa,
+        rhs: Ssa,
+    },
+    /// `%dst = arith.select %cond, %t, %f : f32`
+    ///
+    /// Scalar select. Note the two value operands may differ in type from each
+    /// other across separate selects (`f32` for the winner value, `i32` for the
+    /// winner index), so this carries no single dtype; the emitter resolves the
+    /// result from the operands it is given.
+    Select {
+        dst: Ssa,
+        cond: Ssa,
+        tval: Ssa,
+        fval: Ssa,
+    },
+    /// `%dst = pto.trowargmax ins(%src, %scratch : T, T) outs(%dst : i32-tile)`
+    ///
+    /// The mirror of [`PtoOp::RowReduce`] for the argmax family, but NOT the same
+    /// op: the destination is an **i32** tile one element per block, not an f32
+    /// tile one column wide, and the block winners are picked across afterwards by
+    /// a scalar chain. The `scratch` operand is the generator's own temporary and
+    /// is carried for round-trip fidelity only; it is not a data input.
+    RowArgMax {
+        dst: Ssa,
+        src: Ssa,
+        scratch: Ssa,
+    },
+    /// `"pto.tsetval"(%tile, %idx, %val) : (...) -> ()`
+    ///
+    /// The write half of the `tgetval` pair. It binds no result.
+    SetVal {
+        tile: Ssa,
+        idx: Ssa,
+        val: Ssa,
     },
     /// `%dst = pto.tci ins(%start : i32) outs(%dst : tile)`
     Tci {
@@ -978,6 +1033,9 @@ impl PtoOp {
             PtoOp::Textract { src, .. } => vec![src],
             PtoOp::UnOp { src, .. }
             | PtoOp::RowReduce { src, .. }
+            // `src` is the tile being reduced; `scratch` is the generator's
+            // temporary and is an operand, not a read.
+            | PtoOp::RowArgMax { src, .. }
             | PtoOp::RowExpand { src, .. }
             | PtoOp::ColExpand { src, .. }
             | PtoOp::ColSum { src, .. }
@@ -1001,7 +1059,14 @@ impl PtoOp {
             PtoOp::ScalarConst { .. }
             | PtoOp::MulI { .. }
             | PtoOp::AddI { .. }
+            | PtoOp::CeilDivSi { .. }
             | PtoOp::FpToSi { .. }
+            | PtoOp::CmpF { .. }
+            | PtoOp::Select { .. }
+            // `tile` is a write target and `idx`/`val` are scalars, so a
+            // `tsetval` reads nothing; the mut form re-points the tile, and the
+            // two must stay in step for `tile_reads_and_mut_agree`.
+            | PtoOp::SetVal { .. }
             | PtoOp::Tci { .. }
             | PtoOp::Barrier { .. }
             | PtoOp::Subview { .. }
@@ -1034,6 +1099,9 @@ impl PtoOp {
             PtoOp::Textract { src, .. } => vec![src],
             PtoOp::UnOp { src, .. }
             | PtoOp::RowReduce { src, .. }
+            // `src` is the tile being reduced; `scratch` is the generator's
+            // temporary and is an operand, not a read.
+            | PtoOp::RowArgMax { src, .. }
             | PtoOp::RowExpand { src, .. }
             | PtoOp::ColExpand { src, .. }
             | PtoOp::ColSum { src, .. }
@@ -1052,7 +1120,14 @@ impl PtoOp {
             PtoOp::ScalarConst { .. }
             | PtoOp::MulI { .. }
             | PtoOp::AddI { .. }
+            | PtoOp::CeilDivSi { .. }
             | PtoOp::FpToSi { .. }
+            | PtoOp::CmpF { .. }
+            | PtoOp::Select { .. }
+            // `tile` is a write target and `idx`/`val` are scalars, so a
+            // `tsetval` reads nothing; the mut form re-points the tile, and the
+            // two must stay in step for `tile_reads_and_mut_agree`.
+            | PtoOp::SetVal { .. }
             | PtoOp::Tci { .. }
             | PtoOp::Barrier { .. }
             | PtoOp::Subview { .. }

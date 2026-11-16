@@ -57,6 +57,15 @@ pub fn collect_pto_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf
                 || name == "node_modules"
                 || name == ".docker"
                 || name == ".slicer-cache"
+                // `build_output/` is JIT scratch: `_jit_*` run directories
+                // holding a `ptoas/` subdir of kernels regenerated per run.
+                // Measured 2026-11-13 -- 55 of the 62 artifacts failing the
+                // corpus sweep lived here, all with the same two parse errors
+                // (`unrecognised type \`1)\``/`\`5)\``), and none was tracked
+                // by git. They are not this revision's artifacts any more than
+                // the `.claude` worktree copies were, and leaving them in made
+                // the sweep's denominator depend on what had last been run.
+                || name == "build_output"
             {
                 continue;
             }
@@ -137,6 +146,35 @@ pub fn op_case(op: &str) -> Case {
         "pto.trowmax" | "pto.trowsum" => {
             Case::Line(format!("{op} ins(%t0, %t1 : {T32}, {T32}) outs(%r : {T1})"))
         }
+
+        // The argmax sibling of `trowmax`, added 2026-11-13. Same operand
+        // SHAPE (two f32 row tiles in) but the destination is i32, not f32 --
+        // that dtype difference is exactly what makes it its own AST variant
+        // instead of another `RowKind`, so this case pins it. The scratch slot
+        // is discarded by the parser, so `%t1` stands in for it the same way
+        // the `trowmax` case above does.
+        "pto.trowargmax" => Case::Line(format!(
+            "{op} ins(%t0, %t1 : {T32}, {T32}) outs(%ix : {TIX})"
+        )),
+
+        // The scalar ops the argmax tail is built from, added 2026-11-13 with
+        // the same round. `cmpf` carries a PREDICATE, which is the token the
+        // parser has to split off before the operands, so the case spells one
+        // out; `select` carries the i1 flag the preamble already declares.
+        "arith.cmpf" => Case::Line(format!("%cf = arith.cmpf ogt, %t0, %t1 : {T32}")),
+        "arith.select" => Case::Line(format!(
+            "%sel = arith.select %cnd, %t0, %t1 : {T32}"
+        )),
+
+        // Added by this round too, and it binds a result -- the arm locates the
+        // destination with `find(" = ")`, so the case has to bind one.
+        "arith.ceildivsi" => Case::Line("%cd = arith.ceildivsi %si, %si : i32".to_string()),
+
+        // The write half of the quoted `tgetval` pair: no result, and its
+        // value operand is an i64 scalar rather than a tile.
+        "pto.tsetval" => Case::Line(format!(
+            "\"pto.tsetval\"(%ix, %si, %si64) : ({TIX}, index, i64) -> ()"
+        )),
 
         "pto.trowexpandsub" | "pto.trowexpanddiv" | "pto.trowexpandmul" => {
             Case::Line(format!("{op} ins(%t0, %r : {T32}, {T1}) outs(%t2 : {T32})"))
@@ -247,6 +285,7 @@ pub fn module_with(op_line: &str) -> String {
     %h0 = pto.alloc_tile : !pto.tile_buf<loc=vec, dtype=f16, rows=1, cols=32>
     %si = arith.constant 3 : i32
     %cnd = arith.constant 1 : i1
+    %si64 = arith.constant 0 : i64
     %ma = pto.alloc_tile : !pto.tile_buf<loc=vec, dtype=f16, rows=32, cols=64>
     %mb = pto.alloc_tile : !pto.tile_buf<loc=vec, dtype=f16, rows=64, cols=32>
     %mc = pto.alloc_tile : !pto.tile_buf<loc=vec, dtype=f32, rows=32, cols=32>

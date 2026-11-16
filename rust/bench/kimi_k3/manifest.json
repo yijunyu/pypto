@@ -20,7 +20,7 @@
   "totals": {
     "kernels": 28,
     "tile": 28,
-    "pto": 27,
+    "pto": 28,
     "ascendc": 28,
     "tile_rs": 28,
     "pto_refused": 2,
@@ -38,7 +38,7 @@
     "argmax_k3_1x163840": {
       "tile": "tile/argmax_k3_1x163840.tile",
       "pto": "pto/argmax_k3_1x163840.pto",
-      "pto_refused": "NPU UB budget (arch a2a3): tile of 81920B at offset 164352B would use 246272B > UB_SIZE 194560B (C1); the live tile working set exceeds the Unified Buffer \u2014 reduce tile shapes or free earlier",
+      "pto_refused": "NPU UB budget (arch a2a3): tile of 81920B at offset 164352B would use 246272B > UB_SIZE 194560B (C1); the live tile working set exceeds the Unified Buffer — reduce tile shapes or free earlier",
       "ascendc": "ascendc/argmax_k3_1x163840.cpp",
       "ascendc_sha256_16": "16281a572ac9f421",
       "ascendc_argmax_chunked": "16 x 10240",
@@ -60,13 +60,14 @@
     },
     "attention_decode_k3_1x128": {
       "tile": "tile/attention_decode_k3_1x128.tile",
-      "pto": null,
+      "pto": "pto/attention_decode_k3_1x128.pto",
       "pto_refused": "mlir_to_pto has no arm for `__tile_attention_dyn_f32`; the AscendC runtime-S arm carries this kernel. Its .pto is NOT claimed.",
       "ascendc": "ascendc/attention_decode_k3_1x128.cpp",
       "ascendc_sha256_16": "8b69559bbf6d0b92",
       "device_check": "PASS 2026-11-10 on 910B2 (910b 101.245.76.149, opencompass-01): elements=128 wrong=0 max_abs=4.892e-08 backward_rel=1.014e-07 S=64 support=64.0 against ORACLE 57. The kernel takes S as a RUNTIME 1x1 tile, so the same artefact serves any context up to max_position_embeddings=1048576; Kimi's config.json has no attention sink.",
       "tile_rs": "tile-rs/attention_decode_k3_1x128.rs",
-      "tile_rs_sha256_16": "81fd4d5232656f4b"
+      "tile_rs_sha256_16": "81fd4d5232656f4b",
+      "pto_sha256_16": "89d73df88440f452"
     },
     "embedding_k3_163840x7168": {
       "tile": "tile/embedding_k3_163840x7168.tile",

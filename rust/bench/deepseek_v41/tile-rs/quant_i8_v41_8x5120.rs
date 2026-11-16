@@ -18,19 +18,44 @@ use tile_std::tile::*;
 
 #[no_mangle]
 pub unsafe extern "C" fn bm_quant_i8_8_5120(a0: *mut f32, a1: *mut f32, a2: *mut i8) {
-    let mut lv_n_i = 0;
-    while lv_n_i < 4 {
-    let n_off = lv_n_i * 1280;
-    let t0 = a0;
-    let t1 = t0.wrapping_add((0) + ((((lv_n_i) * (1280))) * 1));
-    let t2 = tile_load_f32::<8, 1280>(t1 as *const f32);
-    let t3 = a1;
-    let t4 = t3;
-    let t5 = tile_load_f32::<1, 8>(t4 as *const f32);
-    let t8 = tile_quantize_f32_i8_tile_scale::<8, 1280, 8>(t2, t5);
-    let t10 = a2;
-    let t11 = t10.wrapping_add((0) + ((((lv_n_i) * (1280))) * 1));
-    tile_store_i8::<8, 1280>(t11 as *mut i8, t8);
-        lv_n_i += 1;
-    }
+    let t0_u0 = a0;
+    let t1_u0 = t0_u0;
+    let t2_u0 = tile_load_strided_f32::<8, 1280, 5120>(t1_u0 as *const f32);
+    let t3_u0 = a1;
+    let t4_u0 = t3_u0;
+    let t5_u0 = tile_load_f32::<1, 8>(t4_u0 as *const f32);
+    let t8_u0 = tile_quantize_f32_i8_tile_scale::<8, 1280, 8>(t2_u0, t5_u0);
+    let t10_u0 = a2;
+    let t11_u0 = t10_u0;
+    tile_store_strided_i8::<8, 1280, 5120>(t11_u0 as *mut i8, t8_u0);
+    let t0_u1 = a0;
+    let t1_u1 = t0_u1.wrapping_add(1280);
+    let t2_u1 = tile_load_strided_f32::<8, 1280, 5120>(t1_u1 as *const f32);
+    let t3_u1 = a1;
+    let t4_u1 = t3_u1;
+    let t5_u1 = tile_load_f32::<1, 8>(t4_u1 as *const f32);
+    let t8_u1 = tile_quantize_f32_i8_tile_scale::<8, 1280, 8>(t2_u1, t5_u1);
+    let t10_u1 = a2;
+    let t11_u1 = t10_u1.wrapping_add(1280);
+    tile_store_strided_i8::<8, 1280, 5120>(t11_u1 as *mut i8, t8_u1);
+    let t0_u2 = a0;
+    let t1_u2 = t0_u2.wrapping_add(2560);
+    let t2_u2 = tile_load_strided_f32::<8, 1280, 5120>(t1_u2 as *const f32);
+    let t3_u2 = a1;
+    let t4_u2 = t3_u2;
+    let t5_u2 = tile_load_f32::<1, 8>(t4_u2 as *const f32);
+    let t8_u2 = tile_quantize_f32_i8_tile_scale::<8, 1280, 8>(t2_u2, t5_u2);
+    let t10_u2 = a2;
+    let t11_u2 = t10_u2.wrapping_add(2560);
+    tile_store_strided_i8::<8, 1280, 5120>(t11_u2 as *mut i8, t8_u2);
+    let t0_u3 = a0;
+    let t1_u3 = t0_u3.wrapping_add(3840);
+    let t2_u3 = tile_load_strided_f32::<8, 1280, 5120>(t1_u3 as *const f32);
+    let t3_u3 = a1;
+    let t4_u3 = t3_u3;
+    let t5_u3 = tile_load_f32::<1, 8>(t4_u3 as *const f32);
+    let t8_u3 = tile_quantize_f32_i8_tile_scale::<8, 1280, 8>(t2_u3, t5_u3);
+    let t10_u3 = a2;
+    let t11_u3 = t10_u3.wrapping_add(3840);
+    tile_store_strided_i8::<8, 1280, 5120>(t11_u3 as *mut i8, t8_u3);
 }

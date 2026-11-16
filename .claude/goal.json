@@ -1,34 +1,46 @@
 {
- "goals": [
-  {
-   "goal": "Raise the pto-models-rolling C_m from the measured 70/72 to the declared 72/72, one real mechanism per round, without counting a representation as a device result.",
-   "percent": 100,
-   "agent": "pypto-fork",
-   "assessed": "2026-11-11",
-   "kpi": {
-    "name": "C_m \u2014 device-verified / K (K=72)",
-    "target": "72/72 kernels with a device PASS recorded against the artefact's hash",
-    "current": "72/72 (100.0%). C_b 68/72 (94.4%), C_s 72/72, L 72/72, T 72/72.",
-    "note": "The GM-plane argmax stream arm landed (v41 8x129280 pair). Remaining C_b 4: the v41 8x131072_pad (UB budget), the i8 1x GEMV, and the two attention K/V streams."
-   },
-   "milestones": [
+  "goals": [
     {
-     "what": "C 72/72: every kernel device-verified with its artefact hash",
-     "done": true
-    },
-    {
-     "what": "i8 16x two-kernel dequant device PASS (ORACLE 54, 4.88e-4)",
-     "done": true
-    },
-    {
-     "what": "i8 1x vector GEMV dequant device PASS (ORACLE 54, 4.88e-4)",
-     "done": true
-    },
-    {
-     "what": "C_b 63/72 (the no-.pto blocked argmax emits/assembles but is not the row-global reduction; small fusions remain)",
-     "done": false
+      "goal": "Raise the pto-models-rolling C_m (LLMs that get throughput end-to-end, = axis E) toward 3/3, one real mechanism per round. The kernel-level preconditions -- every kernel device-verified, and no kernel credited on a representation instead of a device result -- are recorded as milestones and are NOT the goal itself. SUPERSEDED 2026-11-15: this text previously read 'Raise the pto-models-rolling C_m from the measured 70/72 to the declared 72/72', which scored C_m as a kernel count (K=72). Ratified definition: C_m is a MODEL count over M=3.",
+      "percent": null,
+      "assessed": null,
+      "agent": "pypto-fork",
+      "withdrawn": {
+        "date": "2026-11-15",
+        "was_percent": 100,
+        "why": "The operator ruled that C_m means 'LLMs that can get throughput end-to-end', which is the campaign's axis_E_end_to_end -- NOT the kernel-verification rollup this file was scored on. On the ruled definition C_m is UNMEASURED. An unmeasured KPI cannot carry a percent, and asserting 100% on the strength of supporting metrics (C_b, C_s, L, T) that are not the goal is exactly the error the operator identified: 'if it is part of the goal, when unruled/measured/displayed, the achievement of the goal cannot be 100%'.",
+        "not_a_regression": "Nothing below is retracted. The kernel-level results are real and still hold. What is withdrawn is the claim that those results ARE the goal."
+      },
+      "kpi": {
+        "name": "C_m — LLMs that get throughput end-to-end / 3 (axis E)",
+        "target": "3/3 models: each model runs end to end through rspto-generated kernels and holds decode throughput (tokens/s) at or above the torch-ascend baseline for that model, on the same shape and batch. Bar SPECIFIED 2026-11-15 (config.json axis_E_end_to_end.throughput_bar): metric=tokens/s, baseline=torch-ascend (superseding 'AscendC original' per operator 2026-11-15), shape/batch=as run and asserted equal to the baseline run, pass rule=per model. The floor is each model's own measured baseline, so there is no global number; the ratio per model is the record.",
+        "current": "PARTIALLY INSTRUMENTED, 2026-11-15. The measuring half now works end to end: run_e2e.py ran both arms on the same shape (B=2 SEQ=7, the case0/23_LocalAttention reference) on host 910b device 7, paired them, and correctly refused all four bad cases (shape mismatch, token-count mismatch, missing baseline arm, nothing instrumented). Measured PREFILL ratio: rspto 1.767 vs torch-ascend 0.443 = 3.989x, both arms agreeing numerically to MERE ~7e-07 against a 1.221e-04 threshold. This ratio is NOT C_m: it is one forward pass, and the per-run 'tokens' argument is a repeat count. There is no KV cache and no per-token stepping, so no model has yet produced decode throughput. E remains unscored for all 3 models.",
+        "prerequisite": "M (every kernel in a model verified) gates E. The M-side result is 3/3 (models_complete 3, C_M 1.0). Necessary and NOT sufficient for E. C_M (models complete / M=3) and C_m (= E, models with throughput / 3) are no longer the same number, and C (verified kernels / K=72) is a third. CORRECTED 2026-11-15: this field previously read '3/3 (C_M 72/72)', which scored C_M on the kernel denominator K=72 -- exactly the kernel-vs-model confusion the ratified definition exists to end.",
+        "note_corrected_2026_11_15": "The note below is retained for its kernel-level finding, which stands, but its KPI name and its claim to measure the goal are superseded. It also cited 'evidence/0059' and a reader 'scripts/report_pto_models.py -- NEITHER EXISTS. Verified 2026-11-15: there is no evidence/ directory in this repo, and scripts/ contains only mkdocs_hooks.py and setup-demo-env.sh. The C_b 72/72 finding may well be reproducible, but it is NOT reproducible by the path this note names, and the citation was never checked before it was written down.",
+        "note": "The earlier 'C_b 68/72' was a reader artifact, not a corpus gap: the reader kept each kernel's FIRST manifest record instead of its LAST, and required evidence.result to be the bare word 'pass' when a real device result is 'PASS elements=... wrong=0 ...'. Taking the last record and reading the verdict prefix gives C_b 72/72 and C 72/72. The four kernels the census calls 'refused' for pto have .pto files on disk dated Nov 12 04:24 and latest records carrying ptoas-assembles PASS; the census scan predates them."
+      },
+      "milestones": [
+        {
+          "what": "C 72/72: every kernel device-verified with its artefact hash",
+          "done": true,
+          "renamed_2026_11_15": "PRECONDITION, not the goal. This milestone was worded 'C 72/72', which is ratio C over K=72, and was adjacent to a KPI also named C_m -- the near-identical names invited reading a kernel count as the goal. C_m is a model count over M=3 (axis E). This milestone stands as a verified precondition of E."
+        },
+        {
+          "what": "i8 16x two-kernel dequant device PASS (ORACLE 54, 4.88e-4)",
+          "done": true
+        },
+        {
+          "what": "i8 1x vector GEMV dequant device PASS (ORACLE 54, 4.88e-4)",
+          "done": true
+        },
+        {
+          "what": "C_b 72/72: every kernel has BOTH a .pto and a tile-rs .rs, decided by recorded checks rather than census presence",
+          "done": true,
+          "assessed": "2026-11-14",
+          "superseded": "Previously 'C_b 63/72 ... not the row-global reduction'. The 4-kernel gap was the reader reading the wrong record; no kernel is missing a column.",
+          "renamed_2026_11_15": "C_b -- kernels that reproduce a reference bit-for-bit; the milestone was renamed from a goal-attainment percentage so the name states what is counted"
+        }
+      ]
     }
-   ]
-  }
- ]
+  ]
 }

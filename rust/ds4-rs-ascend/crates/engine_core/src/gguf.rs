@@ -1008,13 +1008,32 @@ pub fn ds4_tensor_bytes_limit() -> u64 {
     DS4_TENSOR_BYTES_LIMIT.max(ram.saturating_sub(HEADROOM))
 }
 
-/// Physical RAM in bytes (`hw.memsize`), or None when it cannot be read.
+/// Physical RAM in bytes, or None when it cannot be read.
+/// Tries macOS `sysctl hw.memsize` first, then Linux `/proc/meminfo`.
 pub fn physical_ram_bytes() -> Option<u64> {
-    let out = std::process::Command::new("sysctl")
+    // macOS
+    if let Ok(out) = std::process::Command::new("sysctl")
         .args(["-n", "hw.memsize"])
         .output()
-        .ok()?;
-    String::from_utf8(out.stdout).ok()?.trim().parse().ok()
+    {
+        if let Ok(s) = String::from_utf8(out.stdout) {
+            if let Ok(v) = s.trim().parse::<u64>() {
+                return Some(v);
+            }
+        }
+    }
+    // Linux: first line of /proc/meminfo is "MemTotal: <kB> kB"
+    if let Ok(contents) = std::fs::read_to_string("/proc/meminfo") {
+        for line in contents.lines() {
+            if let Some(rest) = line.strip_prefix("MemTotal:") {
+                let kb_str = rest.trim().trim_end_matches("kB").trim();
+                if let Ok(kb) = kb_str.parse::<u64>() {
+                    return Some(kb * 1024);
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Read an integer metadata value, trying multiple keys in order. Accepts

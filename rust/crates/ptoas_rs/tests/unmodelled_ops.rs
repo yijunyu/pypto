@@ -51,12 +51,19 @@ module {{
     )
 }
 
-/// `pto.trowargmax` -- 96 corpus instances, no arm here, and nothing in this module
+/// `pto.addptr` -- 8 corpus instances, no arm here, and nothing in this module
 /// is wrong except its presence.
-const UNMODELLED: &str = "    pto.trowargmax ins(%t0, %t1 : \
-    !pto.tile_buf<loc=vec, dtype=f32, rows=1, cols=32>, \
-    !pto.tile_buf<loc=vec, dtype=f32, rows=1, cols=32>) outs(%t1 : \
-    !pto.tile_buf<loc=vec, dtype=f32, rows=1, cols=32>)";
+///
+/// This fixture used to be `pto.trowargmax`. That op acquired a parser arm and
+/// an AST variant on 2026-11-13, so the fixture silently stopped being
+/// unmodelled and `op_model_coverage` began returning 0 where this test asserts
+/// 1 -- the test was measuring the corpus's op set, not its own subject. A
+/// fixture for "unmodelled" must be an op nothing models; `pto.addptr` is, and
+/// it is checked against `parser::MODELLED_OPS` below so the next op to be
+/// modelled breaks this test loudly instead of quietly.
+const UNMODELLED: &str = "    %t2 = pto.addptr %t0, %c0 : \
+    !pto.tile_buf<loc=vec, dtype=f32, rows=1, cols=32> -> \
+    !pto.tile_buf<loc=vec, dtype=f32, rows=1, cols=32>";
 
 #[test]
 fn the_control_module_lifts() {
@@ -70,7 +77,7 @@ fn an_unmodelled_op_is_refused_by_the_rust_lift_and_named() {
     let err = convert_pto_to_rust(&module(UNMODELLED))
         .expect_err("an op with no AST meaning has no tile_std lowering");
     assert!(
-        err.contains("`pto.trowargmax`"),
+        err.contains("`pto.addptr`"),
         "the refusal must name the op it could not lower, got: {err}"
     );
     assert!(
@@ -94,7 +101,7 @@ fn an_unmodelled_op_is_refused_by_the_checked_lift_at_its_prescreen() {
     let err = convert_pto_to_tile_safe(&module(UNMODELLED))
         .expect_err("the checked lift refuses strictly more, not less");
     assert!(
-        err.contains("`pto.trowargmax`"),
+        err.contains("`pto.addptr`"),
         "the refusal must name the op, got: {err}"
     );
     assert!(
@@ -162,7 +169,7 @@ fn an_unmodelled_op_round_trips_verbatim_and_is_counted() {
     let src = module(UNMODELLED);
     let out = reemit_pto(&src).expect("carrying the line keeps the round trip faithful");
     assert!(
-        out.contains("pto.trowargmax ins(%t0, %t1 :"),
+        out.contains("pto.addptr %t0, %c0 :"),
         "the unmodelled line was not re-emitted\n{out}"
     );
     // And it is counted as NOT understood, which is what stops a file passing
@@ -232,8 +239,13 @@ fn a_view_whose_rank_disagrees_with_its_operands_is_refused() {
 ///     signature behind it, and GROWS loudly if `tile_std` gains a wrapper
 ///     nobody told the lift about.
 ///
+/// The omission size lives in `ptoas_rs::WRAPPER_TABLE_KNOWN_GAP`, which is where
+/// its derivation and its warning about mismatched signatures are recorded. It
+/// was 53 in this comment until 2026-11-12; the constant did not exist in the
+/// crate at all, so this whole file failed to compile and no gate compiled it.
+///
 /// A stem being a top-level `pub fn` is NOT sufficient to add it: the arm must
-/// pass the operands that function takes, in its order, and several of the 53
+/// pass the operands that function takes, in its order, and several of the 62
 /// take extra operands the composed `tile_<stem>_<dtype>(src)` call does not
 /// supply. A name that exists with a mismatched signature is worse than an
 /// absent one, because it compiles.
@@ -251,7 +263,13 @@ fn the_wrapper_table_is_audited_in_both_directions() {
     for line in src.lines() {
         let Some(rest) = line.strip_prefix("pub fn tile_") else { continue };
         let Some(name) = rest.split('<').next() else { continue };
-        for dt in ["f32", "f16", "bf16", "i8"] {
+        // EVERY dtype suffix `tile_std` puts on a top-level wrapper. This list
+        // governs BOTH directions below: a dtype left out here is invisible to the
+        // overclaim check, so a row naming it would not be caught at all. `i16` was
+        // missing until 2026-11-12 and ten `tile_*_i16` wrappers were being skipped;
+        // adding it is what makes the `maxs`/`ands`/`shls`/`shrs` i16 rows checked.
+        // If `tile_std` grows a new suffix, add it HERE, not only to the table.
+        for dt in ["f32", "f16", "bf16", "i8", "i16", "u32", "i32"] {
             if let Some(stem) = name.strip_suffix(&format!("_{dt}")) {
                 if !stem.is_empty() {
                     exported.entry(stem.to_string()).or_default().insert(dt);

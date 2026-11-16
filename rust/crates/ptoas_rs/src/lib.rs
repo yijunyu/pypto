@@ -59,7 +59,7 @@ pub use ascend_tile_ingress::{check_ingress, project, ProjectResult};
 // The table, plus its MEASURED omission gap, for
 // `tests/unmodelled_ops.rs::the_wrapper_table_is_audited_in_both_directions`.
 // The constant travels with the table because the audit has to compare them.
-pub use emitter::WRAPPERS;
+pub use emitter::{WRAPPER_TABLE_KNOWN_GAP, WRAPPERS};
 pub use ast::*;
 pub use device::{default_a5_910b2_cann85, DeviceSpec};
 pub use plan::{

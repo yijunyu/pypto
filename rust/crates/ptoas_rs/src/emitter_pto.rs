@@ -185,6 +185,57 @@ fn emit_op(out: &mut String, op: &PtoOp, shapes: &BTreeMap<Ssa, TileShape>) -> R
             )
             .unwrap();
         }
+        PtoOp::CeilDivSi { dst, lhs, rhs } => {
+            writeln!(
+                out,
+                "    {} = arith.ceildivsi {}, {} : i32",
+                dst.0, lhs.0, rhs.0,
+            )
+            .unwrap();
+        }
+        PtoOp::SetVal { tile, idx, val } => {
+            // The value operand is a scalar SSA, not a tile, so it gets no
+            // type from the shapes map. `tile` does, and it is the one the
+            // parser needs to re-read the destination.
+            // Neither `idx` nor `val` is a tile: the destination tile is the
+            // only operand the shapes map can type, and the parser only needs
+            // the destination's text to rebuild the variant. Spelling the two
+            // scalars as `index`/`i64` matches the corpus and the parser arm.
+            let tile_ty = tile_ty_str(shapes, tile)?;
+            writeln!(
+                out,
+                "    \"pto.tsetval\"({}, {}, {}) : ({tile_ty}, index, i64) -> ()",
+                tile.0, idx.0, val.0
+            )
+            .unwrap();
+        }
+        PtoOp::RowArgMax { dst, src, scratch } => {
+            // Unlike `RowReduce`, this variant KEEPS its scratch operand (the
+            // parser stores it), so the text has to name the same SSA back or
+            // the AST differs across the round trip -- which is exactly what
+            // `Transpose` below does with its scratch slot.
+            let src_ty = tile_ty_str(shapes, src)?;
+            let scr_ty = tile_ty_str(shapes, scratch)?;
+            let dst_ty = tile_ty_str(shapes, dst)?;
+            writeln!(
+                out,
+                "    {} = pto.trowargmax ins({}, {} : {src_ty}, {scr_ty}) outs({} : {dst_ty})",
+                dst.0, src.0, scratch.0, dst.0,
+            )
+            .unwrap();
+        }
+        PtoOp::CmpF { dst, pred, lhs, rhs } => {
+            writeln!(out, "    {} = arith.cmpf {}, {}, {} : f32", dst.0, pred, lhs.0, rhs.0)
+                .unwrap();
+        }
+        PtoOp::Select { dst, cond, tval, fval } => {
+            writeln!(
+                out,
+                "    {} = arith.select {}, {}, {} : f32",
+                dst.0, cond.0, tval.0, fval.0
+            )
+            .unwrap();
+        }
         PtoOp::GetVal { dst, src, idx } => {
             writeln!(
                 out,

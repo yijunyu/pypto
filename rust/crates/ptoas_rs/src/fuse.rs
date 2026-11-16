@@ -652,8 +652,22 @@ fn reads_of(op: &PtoOp) -> Vec<Ssa> {
         // other way would let a fusion delete an intermediate that an op we
         // cannot interpret still consumes. (Ported from
         // `pto-rs-viewpoint-rebase` together with the variant.)
-        PtoOp::MulI { lhs, rhs, .. } | PtoOp::AddI { lhs, rhs, .. } => vec![lhs.clone(), rhs.clone()],
+        PtoOp::MulI { lhs, rhs, .. }
+        | PtoOp::AddI { lhs, rhs, .. }
+        | PtoOp::CeilDivSi { lhs, rhs, .. } => vec![lhs.clone(), rhs.clone()],
         PtoOp::GetVal { src, .. } | PtoOp::FpToSi { src, .. } => vec![src.clone()],
+        // A comparison reads both operands; a select reads all three of its
+        // inputs. Narrowing these would let fusion delete a live value.
+        PtoOp::CmpF { lhs, rhs, .. } => vec![lhs.clone(), rhs.clone()],
+        PtoOp::Select { cond, tval, fval, .. } => {
+            vec![cond.clone(), tval.clone(), fval.clone()]
+        }
+        // The argmax SOURCE is a read; `scratch` is the generator's own
+        // temporary and carries no data in.
+        PtoOp::RowArgMax { src, .. } => vec![src.clone()],
+        // `tsetval` reads its index and value. The tile is a write TARGET, so
+        // it is named in `tile_write`, not here.
+        PtoOp::SetVal { idx, val, .. } => vec![idx.clone(), val.clone()],
         PtoOp::Tci { dst, .. } => vec![dst.clone()],
         PtoOp::TSort32 { values, indices, .. } => vec![values.clone(), indices.clone()],
         PtoOp::TGather { src, .. } => vec![src.clone()],

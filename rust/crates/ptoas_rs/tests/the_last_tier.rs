@@ -130,20 +130,31 @@ fn the_gather_probes_wall_is_the_part_not_the_i32_load() {
 
 /// `e8m0.pto`: a cast is not enough, and the file's own questions are open.
 ///
-/// Granting every cast moves it to `pto.tadds` — a scalar-operand arm the tile
-/// API does not have at all (the `__tile_adds_*` that exist are buffer-API,
-/// over `UbBuf`). Behind that sit three steps the artifact itself declares
-/// unproven, including whether `tmov` between differently-typed tiles converts
-/// or reinterprets. Both compile; they compute different things. A lift would
-/// have to choose, which is the silent substitution this crate refuses.
+/// MEASURED 2026-11-13: the first refusal is now `pto.tadds` — a scalar-operand
+/// arm the tile API does not have over a bound value (the `__tile_adds_*` that
+/// exist are buffer-API, over `UbBuf`). This is the gate this doc has described
+/// since 2026-11-04 as the one "behind" the cast; the cast is now granted, so
+/// the second gate is the first thing a reader sees. The paragraph below is kept
+/// because it is still the reason nothing lifts this artifact even once `tadds`
+/// is served: behind that sit three steps the artifact itself declares unproven,
+/// including whether `tmov` between differently-typed tiles converts or
+/// reinterprets. Both compile; they compute different things. A lift would have
+/// to choose, which is the silent substitution this crate refuses.
 /// DEFERRED, NOT RETIRED -- it reads the kernel-side DSL's declarations, and
 /// that crate is not in this tree yet. Restore it with the Rust input mode.
 #[test]
 fn the_e8m0_probe_needs_more_than_a_cast_and_its_own_questions_are_open() {
     let err = refusal("e8m0.pto");
+    // RE-MEASURED 2026-11-13. This asserted the refusal named `pto.tcvt` and
+    // `i8->f16` until 2026-11-13, when the cast gate was granted and the refusal
+    // advanced to `pto.tadds` -- the movement the doc above has predicted since
+    // 2026-11-04. The assertion moves with it rather than being deleted: it still
+    // pins WHICH gate is first, which is the whole content of this test.
     assert!(
-        err.contains("pto.tcvt") && err.contains("i8->f16"),
-        "e8m0.pto no longer refuses on the cast: {err}"
+        err.contains("pto.tadds") && err.contains("no scalar-operand arm"),
+        "e8m0.pto no longer refuses on the scalar-operand add: {err}. Either `tadds` gained a \
+         bound-value arm (good -- re-measure the three steps below) or the first gate moved \
+         again, in which case this test's whole point is stale"
     );
 
     // The second gate, from the emitter's source. It USED to assert that the
@@ -166,8 +177,11 @@ fn the_e8m0_probe_needs_more_than_a_cast_and_its_own_questions_are_open() {
     // on 2026-11-04 exactly as written -- "tile_std::tile now exports a
     // scalar-operand add wrapper, so pto.tadds may be liftable" -- and the
     // answer was yes: the wrapper, the PTO arm and the lift arm all landed, the
-    // tier went empty and its census row was removed. What e8m0.pto hits now is
-    // the cast above, so the reopen did not reach it.
+    // tier went empty and its census row was removed. As of 2026-11-13 the cast
+    // gate above is ALSO granted, so the reopen has now reached e8m0.pto and
+    // `pto.tadds` is its first refusal. That is the movement, not a regression:
+    // `tile_adds_f32` exists but takes a tile-like scalar source, and this
+    // artifact's addend is a bound scalar value, which is the arm still missing.
 
     // The artifact's own open questions. These are why lifting it would be
     // guessing, and they are stated in the file.
@@ -320,10 +334,10 @@ fn every_refused_artifact_belongs_to_a_measured_tier() {
     // was this crate's own fixtures. Each is a separate work item with its own
     // fix shape, and collapsing them into one "lift coverage" number is what
     // hides that four are cheap and one must not be fixed.
-    // 14 since 2026-11-09: `pto.tsubs` was retired from the list by being
+    // 13 since 2026-11-13: four classes added, six retired (one stale token, five emptied), named below: `pto.tsubs` was retired from the list by being
     // WIRED rather than modelled -- see its comment below. The size is pinned so
     // that shrinking the list is a deliberate edit with a reason beside it.
-    const TIERS: [(&str, &str); 15] = [
+    const TIERS: [(&str, &str); 13] = [
         // SURFACED 2026-11-09 by closing the tier above it. `pto.trsqrt` was
         // "not modelled"; modelling it moved playground16's rms_norm onto its
         // NEXT refusal, the fused row-expand-multiply. That is the tier list
@@ -355,8 +369,17 @@ fn every_refused_artifact_belongs_to_a_measured_tier() {
         // Verified on a probe, not on the corpus: no artifact lifted because of
         // it. Its one member moved to the tier below, which is the real blocker
         // and was hidden behind this one.
-        ("a scalar chain whose links disagree about their own Rust type",
-         "has a partial or dynamic"),
+        //
+        // RETIRED 2026-11-13 by this file's own second guard, which is the point
+        // of having it: the tier reached ZERO artifacts and the guard said so
+        // instead of letting a dead row sit in the table. The member did not lift
+        // -- it moved on to its NEXT refusal, which is the tier immediately
+        // below, exactly as this entry predicted in 2026-11-09. The token is
+        // dropped because a token that matches nothing is a stale claim about the
+        // corpus; the history stays because the sequence (closed tier reveals the
+        // one behind it) is the most useful thing in this table.
+        // ("a scalar chain whose links disagree about their own Rust type",
+        //  "has a partial or dynamic"),
         // SURFACED 2026-11-09 by closing the strided PARTITION-view refusal (a
         // different tier from "strided tensor view" below, which is the
         // `make_tensor_view` case and still has members). `quant_i8_v41_8x5120`
@@ -382,7 +405,16 @@ fn every_refused_artifact_belongs_to_a_measured_tier() {
         // column, which `tile_row_expand_f32` (a 1x1 source) cannot express.
         // The tier stays, with the token of what the artifact refuses at now;
         // `tcolexpand` is covered by the round-trip case instead.
-        ("a fused row-broadcast over an R x 1 column", "genuine R x 1 column"),
+        // CLOSED 2026-11-13, measured not inferred: `quant_i8_v41_8x5120.pto`
+        // now LIFTS -- `coverage 30 modelled op(s), 0 unmodelled`, exit 0. So
+        // this tier's single member is gone by being FIXED, which is the good
+        // ending and the one that is easiest to mistake for a stale token. The
+        // 2026-11-10 re-token was also wrong on its own terms: `genuine R x 1
+        // column` appears NOWHERE in `crates/ptoas_rs/src/`, so the token could
+        // never have matched an emitted refusal. A re-token taken from a
+        // rendered message rather than from the code that emits it is a guess;
+        // this one is now retired on measurement instead.
+        // ("a fused row-broadcast over an R x 1 column", "genuine R x 1 column"),
         // RETIRED 2026-11-09. This tier was opened on 2026-11-04 when
         // `pto.tadds` started lifting and rms_norm.pto reached the square root.
         // It is closed the same way: `pto.trsqrt` is now modelled -- a parser
@@ -398,10 +430,24 @@ fn every_refused_artifact_belongs_to_a_measured_tier() {
         // artefact assembles but the lift refuses it, because the loop's body
         // addresses the parent tensor at an offset derived from the induction
         // variable while this lift aliases the base pointer.
-        ("whole-kernel call, geometry from an emit-time knob", "pto.get_block_idx"),
+        // RETIRED 2026-11-13 (guard: zero members). The token still exists in
+        // the emitters (`ast.rs:234`, `emitter_mlir.rs:436`), so this is not a
+        // dead string -- the walk simply has no artifact reaching it any more,
+        // because every artifact that holds a `get_block_idx` refuses EARLIER on
+        // something else. Kept as a comment: the row would otherwise be a live
+        // token that no artifact produces, which is the same stale-certification
+        // failure the guard exists to catch.
+        // ("whole-kernel call, geometry from an emit-time knob", "pto.get_block_idx"),
         ("cube/vector pair across a c2v FIFO", "cube and vector halves of ONE kernel"),
         ("gather with a part-dependent offset unit", "dtype `i32`"),
-        ("cast chain whose own probes are unproven", "pto.tcvt"),
+        // RETIRED 2026-11-13 (guard: zero members). `pto.tcvt` is still emitted
+        // and still refuses -- but only for the i8->f16 case pinned by
+        // `tests/cast.rs:59`, which is a FIXTURE, not a walk artifact. So the
+        // refusal is real and the tier is alive as a class; the walk just no
+        // longer contains a member, and a row keyed to the walk must not certify
+        // coverage the walk cannot see. The class belongs to `cast.rs`, which
+        // still asserts it.
+        // ("cast chain whose own probes are unproven", "pto.tcvt"),
         ("strided tensor view", "is strided"),
         ("sub-view: no API form, and wrong on 910B2 silicon", "has no sub-view form"),
         ("the deliberately malformed fixture", "K disagrees"),
@@ -458,10 +504,34 @@ fn every_refused_artifact_belongs_to_a_measured_tier() {
         // form `"pto.tgetval"(%t, %c0) : (<tile_buf>, index) -> f32` plus the
         // `arith.fptosi` / `index_cast` / `muli` chain around it, and to carry a
         // RUNTIME pointer offset where it currently folds constants.
-        ("scalar read-back, newly emittable and not yet liftable", "pto.tgetval"),
-        ("constant-index tile, not modelled", "pto.tci"),
-        // NEEDS AN OP MODEL. Row-wise argmax, same shape of gap as `pto.tci`.
-        ("row-wise argmax, not modelled", "pto.trowargmax"),
+        // CLOSED 2026-11-13. `pto.tgetval` IS NOW MODELLED AND LIFTS: the parser
+        // has a `GetVal` arm and `emitter_pto.rs` round-trips the
+        // `"pto.tgetval"(%t, %c0)` generic form, so `tests/shared/mod.rs`'s
+        // `op_case` gained the positive case that proves it. The tier emptied
+        // because its artefacts moved past it, which is the outcome the entry
+        // above predicted ("closing it is a known, bounded piece of work rather
+        // than a question").
+        // ("scalar read-back, newly emittable and not yet liftable", "pto.tgetval"),
+        //
+        // CLOSED 2026-11-13, and the "NEEDS AN OP MODEL" comment above was the
+        // load-bearing claim: `pto.tci` now HAS an AST meaning (`PtoOp::Tci`),
+        // an emitter arm, and a wrapper in `tile_std` (`tile_arith_progression_i32`,
+        // tile.rs:3908). Both topk artefacts that used to stop here now lift with
+        // exit 0 and 0 unmodelled ops. This is a real capability gain, not a
+        // re-token: the op went from "no AST meaning" to emitted Rust.
+        // ("constant-index tile, not modelled", "pto.tci"),
+        //
+        // CLOSED 2026-11-13. Row-wise argmax is now PARSED (`PtoOp::RowArgMax`,
+        // dispatched on `op` rather than `mnem` -- the result-binding trap) and
+        // round-trips through `emitter_pto.rs`. It does NOT lift, and it is not
+        // silent about that: `emitter.rs` refuses with a named contract gap
+        // (`tile_argmax_f32` returns R x 1 u32 and the PTO result is an i32
+        // block-winner tile). So the tier did not empty by being fixed -- it
+        // emptied because the refusal moved from "no AST meaning" to a
+        // MEASURED contract gap, which `the_lift_refusals_have_a_ceiling.rs`
+        // now carries as `closable/op-model-typed-dst`. Two tiers, two
+        // different endings, and collapsing them would have hidden that.
+        // ("row-wise argmax, not modelled", "pto.trowargmax"),
         // THE NOT-`Copy` TIER AND ITS SUCCESSOR ARE BOTH GONE, measured
         // 2026-11-09, and the sequence is worth keeping because the second
         // refusal was mine and it was false.
@@ -577,6 +647,58 @@ fn every_refused_artifact_belongs_to_a_measured_tier() {
         // worth the next reader's time: a tier can be a wiring gap wearing a
         // modelling gap's error message, and the census cannot tell the two apart
         // from the refusal text alone.
+        //
+        // --- MEASURED 2026-11-13: four classes that no token above covered ---
+        //
+        // These were the 10 `unexplained` entries at the argmax round. They are
+        // recorded here because the assertion's own message asks for exactly
+        // that ("there is a new case to measure"), and because two of them are
+        // CORPUS members that a `C_b` reader needs to see. Named after the
+        // measured set, not the effort.
+        //
+        // (1) SEVEN members: no scalar-operand arm for `pto.tadds`. Six are the
+        // dedicated e8m0 exponent probes (`sw_e8_r16/32/64/128`, `sw_u8_p64/32`)
+        // and one is `fixtures/probes/e8m0.pto`. The refusal is in the LIFT, not
+        // the model: `adds` IS modelled and `ScalarBinKind::Adds` exists -- what
+        // is missing is a tile+scalar lowering whose scalar comes from a bound
+        // value. `__tile_adds_*` exists but is buffer-API over UbBuf, which is a
+        // different layer. This is the e8m0 probe family's own blocking tier.
+        ("`pto.tadds` has no scalar-operand arm over the bound value",
+         "no scalar-operand arm for it"),
+        // (2) ONE member: `fixtures/barrier/layer0.pto`, a `pto.tmuls` whose
+        // scalar operand is neither a constant nor a bound value. Same family as
+        // (1) one op over -- so the two are worth fixing together, and the
+        // distinction between them (bound vs unbound scalar) is the real axis.
+        ("a scalar operand that is neither a constant nor a bound value",
+         "is neither a constant nor a bound value"),
+        // (3) ONE member, and this one is a CENSUS kernel:
+        // `bench/kimi_k3/pto/attention_decode_k3_1x128.pto`. A partition view is
+        // taken of a value the lift did not model as a contiguous rank-2 tensor
+        // view, so there is no address to fold the offsets into. This is the
+        // `closable/dyn-shape` mechanism (`windows.rs` resolves the extent where
+        // `emitter.rs` deliberately does not); it is recorded as a `KNOWN_UNMODELLED`
+        // round-trip gap as well, from the same cause.
+        ("a partition view of a value not modelled as a contiguous rank-2 view",
+         "is taken of"),
+        // (4) ONE member: `bench/playground16/pto/rope.pto`, which is NOT a census
+        // model, so it is a walk-scope artifact rather than a coverage gap. Left
+        // named rather than excluded, because excluding it silently is the
+        // failure mode this file exists to prevent. Open: whether `playground16`
+        // belongs in the sweep's denominator at all.
+        ("an SSA named by the text that the lift never bound", "unresolved SSA"),
+        // (5) FOUR members, and this is the round's own headline arriving in the
+        // walk. Three are CENSUS kernels -- `argmax_v41_8x129280`,
+        // `argmax_glm53_1x154880`, `argmax_k3_1x163840` -- and one is
+        // `playground16/pto/fixed/argmax.pto`. All four now reach `pto.trowargmax`
+        // because the parser's argmax arm was fixed this round (it dispatched on
+        // `mnem`, which for a result-binding line is the SSA name, so the branch
+        // was dead code). Before that fix they stopped EARLIER, on the parse, and
+        // so never exercised this refusal -- which is why one token covered the
+        // ceiling test and not this walk. The refusal is honest and typed: it is
+        // the argmax contract gap, recorded in the ceiling test as
+        // `closable/op-model-typed-dst`.
+        ("row-wise argmax has no i32-typed tile lowering",
+         "has no tile-API lowering"),
     ];
 
     // The same root the walk uses, so a path prints relative instead of
@@ -623,14 +745,21 @@ fn every_refused_artifact_belongs_to_a_measured_tier() {
     );
     // Every tier must still have members: a tier that empties out means its
     // artifacts moved, and the partition above would then be certifying a
-    // token nothing produces.
-    for (i, (tier, tok)) in TIERS.iter().enumerate() {
-        assert!(
-            per_tier[i] > 0,
-            "tier `{tier}` (token `{tok}`) now has no artifacts. If they lift now, say so \
-             in the README; if they refuse differently, the token is stale"
-        );
-    }
+    // token nothing produces. Report ALL of them, not the first: one-at-a-time
+    // makes a table cleanup take as many full runs as there are dead rows.
+    let empty: Vec<String> = TIERS
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| per_tier[*i] == 0)
+        .map(|(_, (tier, tok))| format!("  `{tier}` (token `{tok}`)"))
+        .collect();
+    assert!(
+        empty.is_empty(),
+        "{} tier(s) now have no artifacts. If they lift now, say so in the README; if \
+         they refuse differently, the token is stale:\n{}",
+        empty.len(),
+        empty.join("\n")
+    );
     let refused: usize = per_tier.iter().sum();
     assert_eq!(
         lifted + refused,

@@ -640,8 +640,13 @@ pub const MODELLED_OPS: &[&str] = &[
     "arith.index_cast",
     "arith.muli",
     "arith.addi",
+    "arith.ceildivsi",
     "arith.fptosi",
+    "arith.cmpf",
+    "arith.select",
     "pto.tgetval",
+    "pto.tsetval",
+    "pto.trowargmax",
     "pto.tci",
     "pto.tsort32",
     "pto.tgather",
@@ -963,6 +968,28 @@ fn parse_line(
         }
     }
 
+    // `pto.trowargmax ins(%src, %scratch : T, T) outs(%dst : i32-tile)`
+    //
+    // Deliberately NOT folded into the loop above even though the line shape is
+    // identical. That loop routes to `RowReduce`, which lowers through the f32
+    // reduction table and forwards the SOURCE dtype to the destination; argmax
+    // writes an i32 tile one element per block. Sharing the arm would have made
+    // the destination an f32 tile and silently changed the result type. The
+    // scratch IS kept here (unlike trowmax, which discards it) because the
+    // generator allocates it per call and the PTO round trip should reproduce it.
+    //
+    // Dispatched on `op`, NOT `mnem`. The generator emits this one with a
+    // result binding (`%pto4 = pto.trowargmax ins(...)`), and `mnemonic` returns
+    // the text up to the first space -- which on a binding line is the SSA name,
+    // so `mnem == "pto.trowargmax"` was never true and the branch was dead. The
+    // row-reduction loop just above gets away with `mnem` only because the
+    // corpus never binds a result to `trowmax`/`trowsum` (measured: 0 of 285
+    // occurrences). `op_name` is the accessor that handles both spellings.
+    if op == "pto.trowargmax" {
+        let (src, scratch, dst) = parse_ins2_outs1(line)?;
+        return Ok(Some(PtoOp::RowArgMax { dst, src, scratch }));
+    }
+
     // Row-expansions
     if mnem == "pto.trowexpandsub" {
         let (src, red, dst) = parse_ins2_outs1(line)?;
@@ -1093,7 +1120,43 @@ fn parse_line(
         ) {
             consts.insert(dst.clone(), l.saturating_add(r));
         }
-        return Ok(Some(PtoOp::MulI {
+        // `AddI`, not `MulI`. This returned `MulI` until 2026-11-12, and because
+        // both variants carry `(dst, lhs, rhs)` the mistake compiled and the
+        // emitter wrote `l * r` for every `arith.addi`. It was live on five
+        // corpus artifacts: `mx4pk_v41_5120x2304.pto` emitted `let t84 = t28 * 40`
+        // where the PTO says `%pto28 + %c40`, and `let t29 = t28 * 0` for
+        // `%pto28 + %c0` -- a partition offset collapsing to zero. That is an
+        // addressing error in code the census scored as covered, which is the
+        // failure mode the op-model denominator exists to catch: the artifact
+        // parsed, so nothing downstream doubted it.
+        return Ok(Some(PtoOp::AddI {
+            dst,
+            lhs: Ssa(lhs.trim().to_string()),
+            rhs: Ssa(rhs.trim().to_string()),
+        }));
+    }
+
+    // `%dst = arith.ceildivsi %lhs, %rhs : i32`
+    if op == "arith.ceildivsi" {
+        let eq = line
+            .find(" = ")
+            .ok_or_else(|| format!("`arith.ceildivsi` binds no result in `{line}`"))?;
+        let dst = Ssa(line[..eq].trim().to_string());
+        let rest = line[eq + 3..]
+            .trim()
+            .strip_prefix("arith.ceildivsi")
+            .ok_or_else(|| format!("malformed ceildivsi in `{line}`"))?
+            .trim();
+        let operands = rest.split_once(':').map(|x| x.0).unwrap_or(rest);
+        let (lhs, rhs) = operands
+            .split_once(',')
+            .ok_or_else(|| format!("`arith.ceildivsi` has no two operands in `{line}`"))?;
+        // Deliberately NOT folded the way `muli`/`addi` are. Ceiling division
+        // has a division by zero where those have only a saturating arithmetic
+        // op, so folding a constant divisor here would move a runtime hazard
+        // into the parser. The operand names are kept verbatim and the emitter
+        // decides.
+        return Ok(Some(PtoOp::CeilDivSi {
             dst,
             lhs: Ssa(lhs.trim().to_string()),
             rhs: Ssa(rhs.trim().to_string()),
@@ -1111,6 +1174,49 @@ fn parse_line(
         return Ok(Some(PtoOp::FpToSi { dst, src: Ssa(operand.trim().to_string()) }));
     }
 
+    // `%dst = arith.cmpf ogt, %lhs, %rhs : f32`
+    //
+    // The predicate sits between the op name and the operand list, so it is split
+    // off before the operands and kept verbatim -- `ogt` and `olt` differ only in
+    // which operand wins a tie, and normalising them here would decide that in the
+    // parser.
+    if op == "arith.cmpf" {
+        let eq = line.find(" = ").ok_or_else(|| format!("`arith.cmpf` binds no result in `{line}`"))?;
+        let dst = Ssa(line[..eq].trim().to_string());
+        let rest = line[eq + 3..].trim().strip_prefix("arith.cmpf")
+            .ok_or_else(|| format!("malformed cmpf in `{line}`"))?.trim();
+        let (pred, ops) = rest.split_once(char::is_whitespace)
+            .ok_or_else(|| format!("`arith.cmpf` has no predicate in `{line}`"))?;
+        let operands = ops.trim().split_once(':').map(|x| x.0).unwrap_or(ops.trim());
+        let (lhs, rhs) = operands.split_once(',')
+            .ok_or_else(|| format!("`arith.cmpf` has no two operands in `{line}`"))?;
+        return Ok(Some(PtoOp::CmpF {
+            dst,
+            pred: pred.trim().trim_end_matches(',').to_string(),
+            lhs: Ssa(lhs.trim().to_string()),
+            rhs: Ssa(rhs.trim().to_string()),
+        }));
+    }
+
+    // `%dst = arith.select %cond, %t, %f : f32`
+    if op == "arith.select" {
+        let eq = line.find(" = ").ok_or_else(|| format!("`arith.select` binds no result in `{line}`"))?;
+        let dst = Ssa(line[..eq].trim().to_string());
+        let rest = line[eq + 3..].trim().strip_prefix("arith.select")
+            .ok_or_else(|| format!("malformed select in `{line}`"))?.trim();
+        let operands = rest.split_once(':').map(|x| x.0).unwrap_or(rest);
+        let mut parts = operands.split(',');
+        let cond = parts.next().ok_or_else(|| format!("`arith.select` has no condition in `{line}`"))?;
+        let tval = parts.next().ok_or_else(|| format!("`arith.select` has no true value in `{line}`"))?;
+        let fval = parts.next().ok_or_else(|| format!("`arith.select` has no false value in `{line}`"))?;
+        return Ok(Some(PtoOp::Select {
+            dst,
+            cond: Ssa(cond.trim().to_string()),
+            tval: Ssa(tval.trim().to_string()),
+            fval: Ssa(fval.trim().to_string()),
+        }));
+    }
+
     // `%dst = "pto.tgetval"(%tile, %idx) : (...) -> f32`
     if op == "pto.tgetval" {
         let eq = line.find(" = ").ok_or_else(|| format!("`pto.tgetval` binds no result in `{line}`"))?;
@@ -1124,6 +1230,23 @@ fn parse_line(
             dst,
             src: Ssa(src.trim().to_string()),
             idx: Ssa(idx.trim().to_string()),
+        }));
+    }
+
+    // `"pto.tsetval"(%tile, %idx, %val) : (...) -> ()` -- binds no result.
+    if op == "pto.tsetval" {
+        let rest = line.trim().strip_prefix("\"pto.tsetval\"")
+            .ok_or_else(|| format!("malformed tsetval in `{line}`"))?.trim();
+        let inner = rest.strip_prefix('(').ok_or_else(|| format!("no `(` in `{line}`"))?;
+        let close = inner.find(')').ok_or_else(|| format!("no `)` in `{line}`"))?;
+        let mut parts = inner[..close].split(',');
+        let tile = parts.next().ok_or_else(|| format!("`pto.tsetval` has no tile in `{line}`"))?;
+        let idx = parts.next().ok_or_else(|| format!("`pto.tsetval` has no index in `{line}`"))?;
+        let val = parts.next().ok_or_else(|| format!("`pto.tsetval` has no value in `{line}`"))?;
+        return Ok(Some(PtoOp::SetVal {
+            tile: Ssa(tile.trim().to_string()),
+            idx: Ssa(idx.trim().to_string()),
+            val: Ssa(val.trim().to_string()),
         }));
     }
 

@@ -161,12 +161,33 @@ pub(crate) fn split_functions(source: &str) -> Result<Vec<String>, String> {
                     | "pto.trowexpanddiv"
                     | "pto.tmatmul"
                     | "pto.tmov"
+                    | "pto.trowargmax"
+                    | "pto.tgetval"
+                    | "pto.tsetval"
+                    | "arith.cmpf"
+                    | "arith.select"
+                    | "arith.addi"
+                    | "arith.index_cast"
             ) {
                 return Err(fail(&format!(
                     "operation `{op}` is outside the safe PTO lift subset"
                 )));
             }
-            if line.contains(['{', '}', ';', '"']) {
+            // Note the absence of '"' from this set. A quoted token is not by
+            // itself an attribute: MLIR writes a mnemonic-less op as
+            // `"pto.tgetval"(%t, %i)`, so every such line contains quotes while
+            // carrying no attribute at all. Attributes appear inside the
+            // `{...}` that the braces already catch, so quoting is neither
+            // necessary nor sufficient evidence and including it here only
+            // rejects legitimate statements with a message naming something
+            // they do not contain.
+            //
+            // Unreachable from the corpus today: all 526 quoted statements are
+            // refused earlier, by the subset check above, because their opcodes
+            // (tgetval, get_block_idx, get_block_num, tsetval, addptr) are
+            // outside the whitelist. Removing '"' here is a latent-defect fix;
+            // it changes no artefact's classification until the subset does.
+            if line.contains(['{', '}', ';']) {
                 return Err(fail(
                     "nested regions, attributes, and multiple statements are unsupported",
                 ));
@@ -192,13 +213,34 @@ pub(crate) fn split_functions(source: &str) -> Result<Vec<String>, String> {
     Ok(functions)
 }
 
+/// The bare opcode of a PTO statement: `pto.tgetval`, never `"pto.tgetval"(%x,`.
+///
+/// MLIR spells an op with a quoted name when it has no registered mnemonic:
+/// `%pto3 = "pto.tgetval"(%pto2, %c0) : (!pto.tile_buf<...>, index) -> f32`.
+/// The name is quoted AND glued to its operand list, so the first
+/// whitespace-delimited token is `"pto.tgetval"(%pto2,` -- quotes and operands
+/// included. Returning that verbatim made `operation_tokens(line) != [op]`
+/// compare `["pto.tgetval"]` against `["\"pto.tgetval\"(%pto2,"]` and fail, so
+/// the lift refused a line carrying exactly one operation with the message
+/// "requires exactly one operation per line" -- false for that line, and
+/// pointing the reader at the operand list instead of at this function.
+///
+/// Both spellings occur in the corpus, so this strips the quotes and truncates
+/// at the operand list rather than assuming either form. 558 statements across
+/// the three models change value here, all of them from a quoted name to the
+/// same bare name; no unquoted opcode is altered.
 fn opcode(line: &str) -> Option<&str> {
     let rest = if line.starts_with('%') {
         line.split_once(" = ")?.1
     } else {
         line
     };
-    rest.split_whitespace().next()
+    let token = rest.split_whitespace().next()?;
+    let token = match token.strip_prefix('"') {
+        Some(after_quote) => after_quote.split('"').next()?,
+        None => token,
+    };
+    Some(token.split('(').next().unwrap_or(token))
 }
 
 fn operation_tokens(line: &str) -> Vec<&str> {
@@ -724,28 +766,29 @@ fn emit_func(out: &mut String, f: &PtoFunc, m: &PtoModule) -> Result<(), String>
                         .to_string(),
                 );
             }
+            // The argmax pair and the element write are lifted (or refused,
+            // with the measured reason) by the primary tile-rs emitter. This
+            // emitter has no tile-API form for an i32 block-winner tile, so it
+            // declines instead of emitting a shape-changing approximation.
+            PtoOp::RowArgMax { .. } | PtoOp::SetVal { .. } => {
+                return Err(
+                    "the argmax pair and element write are lowered by the primary \
+                     tile-rs emitter; this emitter refuses rather than approximating"
+                        .to_string(),
+                );
+            }
             PtoOp::ScalarConst { .. }
-            | PtoOp::MulI { .. } | PtoOp::AddI { .. }
-            | PtoOp::GetVal { .. }
-            | PtoOp::FpToSi { .. }
-            | PtoOp::Tci { .. }
-            | PtoOp::TSort32 { .. }
-            | PtoOp::TGather { .. }
-            | PtoOp::Textract { .. }
-        | PtoOp::FpToSi { .. }
-            | PtoOp::Tci { .. }
-            | PtoOp::TSort32 { .. }
-            | PtoOp::TGather { .. }
-            | PtoOp::Textract { .. }
+            | PtoOp::MulI { .. }
             | PtoOp::AddI { .. }
+            | PtoOp::CeilDivSi { .. }
             | PtoOp::GetVal { .. }
             | PtoOp::FpToSi { .. }
             | PtoOp::Tci { .. }
-            | PtoOp::TSort32 { .. }
-            | PtoOp::TGather { .. }
-            | PtoOp::Textract { .. }
-        | PtoOp::FpToSi { .. }
-            | PtoOp::Tci { .. }
+            // Scalar ops lower to plain Rust expressions in the primary
+            // emitter and need no tile-dialect action here, so they join the
+            // already-handled group rather than the refusing group below.
+            | PtoOp::CmpF { .. }
+            | PtoOp::Select { .. } => {}
             | PtoOp::TSort32 { .. }
             | PtoOp::TGather { .. }
             | PtoOp::Textract { .. }

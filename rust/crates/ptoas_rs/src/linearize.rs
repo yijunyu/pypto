@@ -91,7 +91,10 @@ fn set_tile_write(op: &mut PtoOp, new: &Ssa) -> bool {
         | PtoOp::Cvt { dst, .. }
         | PtoOp::GatherB { dst, .. }
         | PtoOp::Subview { dst, .. }
-        | PtoOp::Transpose { dst, .. } => {
+        | PtoOp::Transpose { dst, .. }
+        | PtoOp::RowArgMax { dst, .. }
+        | PtoOp::Select { dst, .. }
+        | PtoOp::CmpF { dst, .. } => {
             *dst = new.clone();
             true
         }
@@ -439,7 +442,15 @@ fn tile_write(op: &PtoOp) -> Option<&Ssa> {
         | PtoOp::Cvt { dst, .. }
         | PtoOp::GatherB { dst, .. }
         | PtoOp::Subview { dst, .. }
-        | PtoOp::Transpose { dst, .. } => Some(dst),
+        | PtoOp::Transpose { dst, .. }
+        | PtoOp::RowArgMax { dst, .. }
+        | PtoOp::Select { dst, .. }
+        | PtoOp::CmpF { dst, .. } => Some(dst),
+        // `tsetval` writes INTO an existing tile rather than binding a new one,
+        // so it has no dst to return. It is not `None`-by-oversight: the tile it
+        // mutates is named by `tile`, and marking that as a fresh write would
+        // tell the linearizer a value was redefined when it was only updated.
+        PtoOp::SetVal { .. } => None,
         // A region's body can write anything, so `None` here would be the
         // wrong answer -- but `linearize_func` returns before building this
         // map at all when the function holds a region, which is the only
@@ -448,30 +459,15 @@ fn tile_write(op: &PtoOp) -> Option<&Ssa> {
         PtoOp::TLoad { .. }
         | PtoOp::TStore { .. }
         | PtoOp::ScalarConst { .. }
-        | PtoOp::MulI { .. } | PtoOp::AddI { .. }
-            | PtoOp::GetVal { .. }
-            | PtoOp::FpToSi { .. }
-            | PtoOp::Tci { .. }
-            | PtoOp::TSort32 { .. }
-            | PtoOp::TGather { .. }
-            | PtoOp::Textract { .. }
+        | PtoOp::MulI { .. }
+        | PtoOp::AddI { .. }
+        | PtoOp::CeilDivSi { .. }
+        | PtoOp::GetVal { .. }
         | PtoOp::FpToSi { .. }
-            | PtoOp::Tci { .. }
-            | PtoOp::TSort32 { .. }
-            | PtoOp::TGather { .. }
-            | PtoOp::Textract { .. }
-            | PtoOp::AddI { .. }
-            | PtoOp::GetVal { .. }
-            | PtoOp::FpToSi { .. }
-            | PtoOp::Tci { .. }
-            | PtoOp::TSort32 { .. }
-            | PtoOp::TGather { .. }
-            | PtoOp::Textract { .. }
-        | PtoOp::FpToSi { .. }
-            | PtoOp::Tci { .. }
-            | PtoOp::TSort32 { .. }
-            | PtoOp::TGather { .. }
-            | PtoOp::Textract { .. }
+        | PtoOp::Tci { .. }
+        | PtoOp::TSort32 { .. }
+        | PtoOp::TGather { .. }
+        | PtoOp::Textract { .. }
         | PtoOp::Barrier { .. }
         | PtoOp::BlockQuery { .. }
         | PtoOp::IndexCast { .. }

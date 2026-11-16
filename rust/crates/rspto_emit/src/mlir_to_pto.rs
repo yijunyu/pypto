@@ -14325,6 +14325,32 @@ fn translate_swiglu_quant_rows(
 /// Lowering mirrors `benchmarks/ds4flash_layer_runner/rrope.pto`, which was
 /// validated on this silicon by hand; the point of this function is that the
 /// sequence now comes from codegen.
+///
+/// ## `rows > 1`
+///
+/// `rows` is the number of ROWS OF `x` rotated in one launch — V4.1's
+/// `rope_v41_8x64` is eight of them. Each row is rotated independently and
+/// identically, so the whole block is one tile chain rather than `rows`
+/// chains: the `rows x cols` view of `x` partitions into `rows x h` windows at
+/// column 0 and column `h`, and every arithmetic op below is already
+/// element-wise, so widening the tiles from `1 x h` to `rows x h` IS the
+/// multi-row kernel. The op sequence, its order and its barriers are identical
+/// for every `rows`, which is why `rows = 1` emits byte-for-byte what it
+/// emitted before this extension.
+///
+/// No strided load is needed for that. A `rows x h` window of a `rows x cols`
+/// parent has unit innermost stride and row stride `cols` — exactly the shape
+/// `pto.tload` consumes from a `pto.partition_view`, and the shape the blocked
+/// rmsnorm path (`emit_rms_norm_blocked_pass_a`) already loads and stores at
+/// `rows = 8`. `__tile_load_strided_f32` is for a view whose ROWS are not
+/// adjacent in the parent, which is not this. The closed case named above —
+/// "TLOAD refuses strided views" — is the NON-UNIT INNERMOST stride of
+/// re-weaving adjacent lanes, a different thing from a column window.
+///
+/// `cs` and `sn` are therefore `rows * h` floats, not `h`: one angle table per
+/// row, so rows at different positions (or heads with different tables) rotate
+/// correctly. A caller whose rows share one table replicates it `rows` times on
+/// the host, which costs a memcpy there and keeps one tile shape here.
 /// Bitwise op with an immediate on an si8 tile: `pto.tands` / `pto.tshrs` /
 /// `pto.tshls`.
 ///
@@ -14734,13 +14760,8 @@ fn translate_rope_halves_pto(
     let rows = ctx.resolve_const(args[4].trim());
     let cols = ctx.resolve_const(args[5].trim());
 
-    if rows != 1 {
-        return Err(format!(
-            "rope_halves: rows must be 1 (one head per launch; the host offsets \
-             into the head and the tail, as it does for attention and the output \
-             projection groups), got {}",
-            rows
-        ));
+    if rows == 0 {
+        return Err("rope_halves: rows must be non-zero".to_string());
     }
     if cols == 0 || cols % 2 != 0 {
         return Err(format!("rope_halves: cols must be even and non-zero, got {}", cols));
@@ -14749,6 +14770,10 @@ fn translate_rope_halves_pto(
     // A row_major none_box tile needs 32-byte-aligned rows, so a half of h f32
     // values needs h % 8 == 0. Refuse here with the reason rather than letting
     // ptoas report a byte count the caller cannot act on.
+    //
+    // PER-ROW, and so independent of `rows`: the constraint is on the width of
+    // one row of the half tile and on the column offset `h` each row of the
+    // high half starts at. Both are the same number for every `rows`.
     if h % 8 != 0 {
         return Err(format!(
             "rope_halves: cols/2 = {} must be a multiple of 8 — a row_major \
@@ -14763,57 +14788,68 @@ fn translate_rope_halves_pto(
     let sn_gm = resolve_gm_name(&ctx.resolve_ptr(sn_arg), func);
     let o_gm = resolve_gm_name(&ctx.resolve_ptr(o_arg), func);
 
-    let ty = tile_buf_type(1, h, "f32");
-    let ptv = ptv_type(1, h, "f32");
+    // Every tile below is `rows x h`. At rows = 1 these strings are what they
+    // always were, so the stored artefacts of the rows = 1 corpus do not move.
+    let ty = tile_buf_type(rows, h, "f32");
+    let ptv = ptv_type(rows, h, "f32");
 
     ops.push(format!(
-        "// --- rope (halves): o[0..{h}) = x1*cos - x2*sin, o[{h}..{cols}) = x2*cos + x1*sin ---",
+        "// --- rope (halves), {rows} row(s): o[0..{h}) = x1*cos - x2*sin, \
+         o[{h}..{cols}) = x2*cos + x1*sin ---",
+        rows = rows,
         h = h,
         cols = cols
     ));
 
-    // x split into two contiguous halves. Contiguous only — a strided view would
-    // be rejected on load and silently ignored on store.
-    let xtv = ctx.get_or_make_tv(&x_gm, 1, cols, "f32", ops);
-    let x1pv = ctx.make_pv_at(&xtv, 1, h, "f32", 0, 0, ops);
-    let x2pv = ctx.make_pv_at(&xtv, 1, h, "f32", 0, h, ops);
-    let x1 = ctx.alloc_tile(&format!("{}__rope_x1", x_arg), 1, h, "f32", ops);
-    let x2 = ctx.alloc_tile(&format!("{}__rope_x2", x_arg), 1, h, "f32", ops);
+    // x split into two column halves of the `rows x cols` view. Each half has
+    // unit innermost stride and row stride `cols` — the partition-view shape
+    // `pto.tload` consumes, the same one the blocked rmsnorm path loads at
+    // rows = 8. What TLOAD refuses is a NON-UNIT innermost stride (re-weaving
+    // adjacent lanes), which a column window is not.
+    let xtv = ctx.get_or_make_tv(&x_gm, rows, cols, "f32", ops);
+    let x1pv = ctx.make_pv_at(&xtv, rows, h, "f32", 0, 0, ops);
+    let x2pv = ctx.make_pv_at(&xtv, rows, h, "f32", 0, h, ops);
+    let x1 = ctx.alloc_tile(&format!("{}__rope_x1", x_arg), rows, h, "f32", ops);
+    let x2 = ctx.alloc_tile(&format!("{}__rope_x2", x_arg), rows, h, "f32", ops);
     ops.push(format!("pto.tload ins({} : {}) outs({} : {})  // x_lo", x1pv, ptv, x1, ty));
     ops.push(format!("pto.tload ins({} : {}) outs({} : {})  // x_hi", x2pv, ptv, x2, ty));
 
-    let cstv = ctx.get_or_make_tv(&cs_gm, 1, h, "f32", ops);
-    let cspv = ctx.make_pv_at(&cstv, 1, h, "f32", 0, 0, ops);
-    let cost = ctx.alloc_tile(&format!("{}__rope_cos", x_arg), 1, h, "f32", ops);
+    // One angle table row per row of x: `cs` and `sn` are `rows x h` buffers.
+    // A caller whose rows share one table replicates it on the host.
+    let cstv = ctx.get_or_make_tv(&cs_gm, rows, h, "f32", ops);
+    let cspv = ctx.make_pv_at(&cstv, rows, h, "f32", 0, 0, ops);
+    let cost = ctx.alloc_tile(&format!("{}__rope_cos", x_arg), rows, h, "f32", ops);
     ops.push(format!("pto.tload ins({} : {}) outs({} : {})  // cos", cspv, ptv, cost, ty));
 
-    let sntv = ctx.get_or_make_tv(&sn_gm, 1, h, "f32", ops);
-    let snpv = ctx.make_pv_at(&sntv, 1, h, "f32", 0, 0, ops);
-    let sint = ctx.alloc_tile(&format!("{}__rope_sin", x_arg), 1, h, "f32", ops);
+    let sntv = ctx.get_or_make_tv(&sn_gm, rows, h, "f32", ops);
+    let snpv = ctx.make_pv_at(&sntv, rows, h, "f32", 0, 0, ops);
+    let sint = ctx.alloc_tile(&format!("{}__rope_sin", x_arg), rows, h, "f32", ops);
     ops.push(format!("pto.tload ins({} : {}) outs({} : {})  // sin", snpv, ptv, sint, ty));
     ops.push("pto.barrier <PIPE_ALL>".to_string());
 
-    let a = ctx.alloc_tile(&format!("{}__rope_a", x_arg), 1, h, "f32", ops);
-    let b = ctx.alloc_tile(&format!("{}__rope_b", x_arg), 1, h, "f32", ops);
-    let o1 = ctx.alloc_tile(&format!("{}__rope_o1", x_arg), 1, h, "f32", ops);
+    let a = ctx.alloc_tile(&format!("{}__rope_a", x_arg), rows, h, "f32", ops);
+    let b = ctx.alloc_tile(&format!("{}__rope_b", x_arg), rows, h, "f32", ops);
+    let o1 = ctx.alloc_tile(&format!("{}__rope_o1", x_arg), rows, h, "f32", ops);
     ops.push(format!("pto.tmul ins({}, {} : {}, {}) outs({} : {})", x1, cost, ty, ty, a, ty));
     ops.push(format!("pto.tmul ins({}, {} : {}, {}) outs({} : {})", x2, sint, ty, ty, b, ty));
     ops.push(format!("pto.tsub ins({}, {} : {}, {}) outs({} : {})", a, b, ty, ty, o1, ty));
     ops.push("pto.barrier <PIPE_ALL>".to_string());
 
-    let c = ctx.alloc_tile(&format!("{}__rope_c", x_arg), 1, h, "f32", ops);
-    let d = ctx.alloc_tile(&format!("{}__rope_d", x_arg), 1, h, "f32", ops);
-    let o2 = ctx.alloc_tile(&format!("{}__rope_o2", x_arg), 1, h, "f32", ops);
+    let c = ctx.alloc_tile(&format!("{}__rope_c", x_arg), rows, h, "f32", ops);
+    let d = ctx.alloc_tile(&format!("{}__rope_d", x_arg), rows, h, "f32", ops);
+    let o2 = ctx.alloc_tile(&format!("{}__rope_o2", x_arg), rows, h, "f32", ops);
     ops.push(format!("pto.tmul ins({}, {} : {}, {}) outs({} : {})", x2, cost, ty, ty, c, ty));
     ops.push(format!("pto.tmul ins({}, {} : {}, {}) outs({} : {})", x1, sint, ty, ty, d, ty));
     ops.push(format!("pto.tadd ins({}, {} : {}, {}) outs({} : {})", c, d, ty, ty, o2, ty));
     ops.push("pto.barrier <PIPE_ALL>".to_string());
 
-    // Two contiguous stores. `o` may alias `x`: both halves are fully read into
-    // tiles and reduced before either store, so an in-place rotation is safe.
-    let otv = ctx.get_or_make_tv(&o_gm, 1, cols, "f32", ops);
-    let o1pv = ctx.make_pv_at(&otv, 1, h, "f32", 0, 0, ops);
-    let o2pv = ctx.make_pv_at(&otv, 1, h, "f32", 0, h, ops);
+    // Two column-half stores. `o` may alias `x`: both halves are fully read into
+    // tiles and reduced before either store, so an in-place rotation is safe —
+    // and that stays true at any `rows`, because the reads of every row happen
+    // in the two tloads above, before either tstore.
+    let otv = ctx.get_or_make_tv(&o_gm, rows, cols, "f32", ops);
+    let o1pv = ctx.make_pv_at(&otv, rows, h, "f32", 0, 0, ops);
+    let o2pv = ctx.make_pv_at(&otv, rows, h, "f32", 0, h, ops);
     ops.push(format!("pto.tstore ins({} : {}) outs({} : {})", o1, ty, o1pv, ptv));
     ops.push(format!("pto.tstore ins({} : {}) outs({} : {})", o2, ty, o2pv, ptv));
 
