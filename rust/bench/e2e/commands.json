@@ -1,0 +1,58 @@
+{
+  "description": "E2E decode command templates for the 3 campaign models on the 910b host. Each model has an 'rspto' arm (the ds4-generate engine using device-offloaded rspto kernels) and an 'ascendc' baseline arm (not yet built). Both arms must run with the same --prompt and --max to satisfy run_e2e.py's shape-equality assertion.",
+  "host": "910b (101.245.76.149, root, aarch64 Linux, 8x 910B2 NPU, 65536MB HBM each)",
+  "prerequisites": {
+    "cann_env": "export LD_LIBRARY_PATH=/usr/local/Ascend/cann-9.2.0/aarch64-linux/lib64:$LD_LIBRARY_PATH",
+    "binary": "/root/pypto-fork/rust/ds4-rs-ascend/target/release/ds4-generate",
+    "device_elf": "/root/pypto-fork/ds4-device-elf/combined.elf",
+    "npu_requirement": "devices 0-3 must be free (VLLM workers currently occupy all 8). DS4 MXFP4 merged is 155GB — needs at least 3 NPUs for 2-shard decode (ep2). GLM Q2_K_S is 110GB — needs 2 NPUs. K3 IQ1_S is ~160GB (94 shards) — needs 3 NPUs."
+  },
+  "models": {
+    "deepseek_v41": {
+      "architecture": "deepseek4",
+      "gguf": "/data0/ds4mx/DeepSeek-V4-Flash-MXFP4-merged.gguf",
+      "layers": 43,
+      "quant": "MXFP4",
+      "file_size_gb": 155,
+      "rspto_command": "export LD_LIBRARY_PATH=/usr/local/Ascend/cann-9.2.0/aarch64-linux/lib64:$LD_LIBRARY_PATH && DS4_DEVICE_ELF=/root/pypto-fork/ds4-device-elf/combined.elf /root/pypto-fork/rust/ds4-rs-ascend/target/release/ds4-generate /data0/ds4mx/DeepSeek-V4-Flash-MXFP4-merged.gguf --prompt 'Give me a short introduction to large language models.' --max 128",
+      "ascendc_command": null,
+      "ascendc_note": "No torch-ascend baseline built yet. Candidates: (1) the vLLM serving already on devices 0-3; (2) a standalone AscendC-compiled decode loop matching the same prompt/max.",
+      "cpu_verified": "2026-11-17: binary loads, detects architecture 'deepseek4', registers 43-layer MXFP4 tables, begins prefill on CPU. Timed out at 60s (expected — CPU inference of 155GB model)."
+    },
+    "glm_5_3": {
+      "architecture": "glm5-next",
+      "gguf": "/data0/glm53-gguf/GLM-5.3-Flash-Q2_K_S-00001-of-00002.gguf",
+      "layers": 45,
+      "experts": 288,
+      "quant": "Q2_K_S",
+      "file_size_gb": 110,
+      "rspto_command": "export LD_LIBRARY_PATH=/usr/local/Ascend/cann-9.2.0/aarch64-linux/lib64:$LD_LIBRARY_PATH && DS4_DEVICE_ELF=/root/pypto-fork/ds4-device-elf/combined.elf /root/pypto-fork/rust/ds4-rs-ascend/target/release/ds4-generate /data0/glm53-gguf/GLM-5.3-Flash-Q2_K_S-00001-of-00002.gguf --prompt 'Give me a short introduction to large language models.' --max 128",
+      "ascendc_command": null,
+      "ascendc_note": "No torch-ascend baseline built yet.",
+      "cpu_verified": "2026-11-17: binary loads, detects 'glm5-next', 4096 hidden, 45 layers, 288 experts. Begins prefill on CPU. Timed out at 120s (expected)."
+    },
+    "kimi_k3": {
+      "architecture": "kimi-k3",
+      "gguf": "/data0/kimi-k3-gguf/Kimi-K3-IQ1_S-00001-of-00094.gguf",
+      "layers": 93,
+      "experts": 896,
+      "quant": "IQ1_S",
+      "file_size_gb": 160,
+      "rspto_command": "export LD_LIBRARY_PATH=/usr/local/Ascend/cann-9.2.0/aarch64-linux/lib64:$LD_LIBRARY_PATH && DS4_DEVICE_ELF=/root/pypto-fork/ds4-device-elf/combined.elf /root/pypto-fork/rust/ds4-rs-ascend/target/release/ds4-generate /data0/kimi-k3-gguf/Kimi-K3-IQ1_S-00001-of-00094.gguf --prompt 'Give me a short introduction to large language models.' --max 128",
+      "ascendc_command": null,
+      "ascendc_note": "No torch-ascend baseline built yet.",
+      "cpu_verified": "2026-11-17: binary loads, detects 'kimi-k3', 7168 hidden, 93 layers, 896 experts. Begins prefill on CPU. Timed out at 60s (expected)."
+    }
+  },
+  "run_e2e_usage": {
+    "one_arm": "python3 rust/bench/e2e/run_e2e.py --model deepseek_v41 --arm rspto --batch 1 --seq 128 --tokens 128 --repeat 5 --command '<rspto_command from above>' --out rust/bench/e2e/out",
+    "judge": "python3 rust/bench/e2e/run_e2e.py --judge --model deepseek_v41 --out rust/bench/e2e/out",
+    "judge_all": "python3 rust/bench/e2e/run_e2e.py --judge-all --out rust/bench/e2e/out"
+  },
+  "blockers": [
+    "All 8 NPUs occupied by VLLM workers (devices 0-3 at ~59.5GB HBM, devices 5-7 at ~13.5GB). Models need 110-160GB — requires exclusive access to at least 2-3 NPUs.",
+    "No torch-ascend baseline arm built yet. The ascendc_command for each model is null.",
+    "GLM and K3 device offload path not yet implemented in ds4-generate (CPU-only via generate_greedy_kv). DS4 has the install_devices path."
+  ],
+  "created": "2026-11-17"
+}

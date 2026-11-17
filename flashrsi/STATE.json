@@ -9,16 +9,16 @@
     "L": "73/73",
     "T": "73/73"
   },
-  "kpis_note": "K moved 72->73 on 2026-11-17: rope_v41_halves_8x64 added by the rope-halves emitter. Device-verified on 910b NPU5 at max_rel 2.399e-6 (basic-AscendC rewrite, f64 oracle). PTO ELF crashed (507057) because CANN 9.2 PTO instruction API omits __CCE_Kernel metadata; the basic AscendC equivalent passes. All 73 kernels now at C=1.0.",
+  "kpis_note": "K moved 72->73 on 2026-11-17: rope_v41_halves_8x64 device-verified on 910b NPU5. All 73 kernels at C=1.0. E2E decode commands wired for all 3 models (commands.json) but NPUs occupied by VLLM.",
   "loop": {
-    "condition": "rope_v41_halves_8x64 device-verified on 910b. All 5 KPIs at 73/73. PTO-emitted ELF needs __CCE_Kernel metadata fix for direct device launch (logged as known issue).",
-    "iteration": 192,
-    "next_action": "Wire e2e bench decode commands for all 3 models. Investigate PTO ELF metadata gap for future kernels."
+    "condition": "E2E bench commands wired. CPU decode verified for all 3 models (DS4 deepseek4, GLM glm5-next, K3 kimi-k3). All 8 NPUs occupied by VLLM workers. GLM/K3 device offload not yet in ds4-generate. No torch-ascend baseline arm.",
+    "iteration": 193,
+    "next_action": "When NPUs free: run DS4 rspto arm with device offload and time it. Meanwhile: implement GLM/K3 device offload in ds4-generate. Build torch-ascend baseline commands."
   },
-  "pause_class": null,
-  "pause_need": null,
+  "pause_class": "load",
+  "pause_need": "Free at least 3 NPUs (stop VLLM on devices 0-3 or 4-7) to run DS4 MXFP4 device decode. Models are 110-160GB each.",
   "repo": "/Users/yijun/pypto-fork",
   "status": "running",
   "subgoals": [],
-  "updated": "2026-11-17T18:00:00Z"
+  "updated": "2026-11-17T19:00:00Z"
 }
