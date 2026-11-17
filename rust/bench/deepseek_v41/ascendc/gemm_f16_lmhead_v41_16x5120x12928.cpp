@@ -76,7 +76,7 @@ public:
               mp.isBias = (k0 != 0);
               mp.cmatrixSource = false;
               mp.cmatrixInitVal = (k0 == 0);
-              AscendC::Mmad(c1[g * MPAD * F], a2r, b2r, mp);
+              AscendC::Mmad(c1[g * MPAD], a2r, b2r, mp);
               AscendC::PipeBarrier<PIPE_ALL>();
               qB2.FreeTensor(b2r);
             }
@@ -94,7 +94,7 @@ public:
             fp.reluEn = false;
             fp.quantPre = QuantMode_t::F322F16;
             AscendC::Fixpipe<half, float, AscendC::CFG_ROW_MAJOR>(
-                cGM[(int64_t)n0 + g], c1r[g * MPAD * F], fp);
+                cGM[(int64_t)n0 + g], c1r[g * MPAD], fp);
           }
           qCO1.FreeTensor(c1r);
         }

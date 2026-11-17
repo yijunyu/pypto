@@ -146,6 +146,11 @@ kimi_k3/ascendc/embedding_k3_163840x7168                  dav-2201 k3_embedding_
 # Quantize f32->i8 (oracle 51, symmetric int8: round(x/scale) clamped to [-128,127]).
 # Verified 2026-11-17 on 910B2, max_abs_diff=1 (f16 intermediate rounding).
 deepseek_v41/ascendc/quant_i8_v41_8x5120                 dav-2201 bm_quant_i8_8_5120_do             40960 3 51 1e-5f 1e-5 1 8 5120
+# Cube GEMM f16 (oracle 48, C=A*B row-major: M=MV_N, K=MV_K, N=MV_P).
+# Verified 2026-11-17 on 910B2 dav-c220 (combined AIC+AIV), worst_rel < 4e-4.
+# CO1 buffer index fixed: g*MPAD not g*MPAD*F.
+deepseek_v41/ascendc/gemm_f16_lmhead_v41_16x5120x12928    dav-c220 bm_gemm_f16_16_5120_12928_do    33095680 3 48 1e-3f 1e-3 1 16 5120 12928
+deepseek_v41/ascendc/gemm_f16_lmhead_v41_16x5120x16160    dav-c220 bm_gemm_f16_16_5120_16160_do    41369600 3 48 1e-3f 1e-3 1 16 5120 16160
 # The four /prim/ probe rows were REMOVED 2026-11-10: their .cpp files no longer
 # exist (bench/engine/prim is gone, reverted with the f16 copy playground), so every
 # full run counted four phantom FAILs against a corpus that no longer has them.
