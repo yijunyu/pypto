@@ -30,7 +30,7 @@
     "tile": 18,
     "pto": 18,
     "ascendc": 18,
-    "tile_rs": 17,
+    "tile_rs": 18,
     "pto_refused": 4,
     "rescued_by_search": 5,
     "search_found_nothing": 2,
@@ -369,7 +369,9 @@
       "pto_sha256_16": "38ca753e22f7dad7",
       "ascendc": "ascendc/rope_v41_halves_8x64.cpp",
       "ascendc_sha256_16": "137ded2cacd0a2e6",
-      "halves_formulation_2026_11_16": "REAL ROTATION at any position. Uses __tile_rope_halves_f32 (4 GM args: x, cos, sin, out) instead of the __tile_rope_f32 stub (2 args). The host pre-computes cos(pos*freq) and sin(pos*freq) tables as 8x32 f32 buffers. Supersedes rope_v41_8x64 for the decode loop: that entry is exact only at pos=0, while this one handles any position. Device-verification pending (needs the engine to supply cos/sin tables)."
+      "halves_formulation_2026_11_16": "REAL ROTATION at any position. Uses __tile_rope_halves_f32 (4 GM args: x, cos, sin, out) instead of the __tile_rope_f32 stub (2 args). The host pre-computes cos(pos*freq) and sin(pos*freq) tables as 8x32 f32 buffers. Supersedes rope_v41_8x64 for the decode loop: that entry is exact only at pos=0, while this one handles any position. Device-verification pending (needs the engine to supply cos/sin tables).",
+      "tile_rs": "tile-rs/rope_v41_halves_8x64.rs",
+      "tile_rs_sha256_16": "fd3315ea4d70dfc1"
     }
   },
   "estimated_decode_kernels": {

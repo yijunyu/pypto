@@ -418,5 +418,89 @@ pub fn provably_disjoint(
         // not provably disjoint from constants alone.
         return false;
     };
-    x.base == y.base && (xo + x.len <= yo || yo + y.len <= xo)
+    if x.base != y.base {
+        return false;
+    }
+    // Simple 1D interval check: if the flat spans don't overlap, done.
+    if xo + x.len <= yo || yo + y.len <= xo {
+        return true;
+    }
+    // Strided partitions of the same parent whose per-row column ranges
+    // don't overlap are disjoint even though their 1D spans interleave.
+    // This is the rope-halves pattern: two 8x32 views of an 8x64 parent
+    // at column offsets 0 and 32 — their rows are 64 elements apart and
+    // each row's 32-element slices never meet.
+    if let (Some((xc, xs)), Some((yc, ys))) = (x.strided, y.strided) {
+        if xs == ys {
+            let x_col = xo % xs;
+            let y_col = yo % ys;
+            let x_row = xo / xs;
+            let y_row = yo / ys;
+            // Same row stride; check per-row column ranges don't overlap.
+            if x_col + xc <= y_col || y_col + yc <= x_col {
+                // Rows must also be compatible: either both start at the
+                // same row (the typical case — same row range, different
+                // columns) or one's row range is entirely before the other.
+                let xr = x.len / xs + if x.len % xs > 0 { 1 } else { 0 };
+                let yr = y.len / ys + if y.len % ys > 0 { 1 } else { 0 };
+                if x_row == y_row || x_row + xr <= y_row || y_row + yr <= x_row {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn w(base: &str, off: i64, len: i64, strided: Option<(i64, i64)>) -> Window {
+        Window { base: Ssa(base.to_string()), off: Off::Const(off), len, strided }
+    }
+
+    fn check(a: Window, b: Window) -> bool {
+        let mut m = BTreeMap::new();
+        let ka = Ssa("a".into());
+        let kb = Ssa("b".into());
+        m.insert(ka.clone(), Ok(a));
+        m.insert(kb.clone(), Ok(b));
+        provably_disjoint(&m, &ka, &kb)
+    }
+
+    #[test]
+    fn contiguous_non_overlapping() {
+        assert!(check(w("p", 0, 32, None), w("p", 32, 32, None)));
+    }
+
+    #[test]
+    fn contiguous_overlapping() {
+        assert!(!check(w("p", 0, 33, None), w("p", 32, 32, None)));
+    }
+
+    #[test]
+    fn different_bases_are_not_disjoint() {
+        assert!(!check(w("p", 0, 32, None), w("q", 32, 32, None)));
+    }
+
+    /// The rope-halves pattern: two 8x32 strided views of an 8x64 parent
+    /// at column offsets 0 and 32. 1D spans overlap (0..480 and 32..512)
+    /// but per-row column ranges [0,32) and [32,64) don't meet.
+    #[test]
+    fn strided_halves_are_disjoint() {
+        // 8x32 at col 0 of 8x64: off=0, len=(8-1)*64+32=480, stride=(32,64)
+        let a = w("p", 0, 480, Some((32, 64)));
+        // 8x32 at col 32 of 8x64: off=32, len=480, stride=(32,64)
+        let b = w("p", 32, 480, Some((32, 64)));
+        assert!(check(a, b));
+    }
+
+    /// Two strided views with overlapping column ranges are NOT disjoint.
+    #[test]
+    fn strided_overlapping_columns_are_not_disjoint() {
+        let a = w("p", 0, 480, Some((32, 64)));
+        let b = w("p", 16, 480, Some((32, 64)));
+        assert!(!check(a, b));
+    }
 }
