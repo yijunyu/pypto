@@ -95,6 +95,7 @@ mod tests {
             n_experts: n,
             d_ffn: 4,
             d_model: 8,
+            shard: 0,
         }
     }
 

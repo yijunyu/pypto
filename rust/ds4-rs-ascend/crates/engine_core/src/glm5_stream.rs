@@ -468,6 +468,12 @@ impl ShardedGguf {
     }
 }
 
+/// Public entry point so `gguf::validate_ds4_layout` can load multi-shard
+/// MXFP4 files whose tensors live in later shards.
+pub fn discover_shards_pub(first: &Path) -> Result<Vec<PathBuf>> {
+    discover_shards(first)
+}
+
 /// `…-<idx>-of-<count>.gguf` → all `count` ordered shard paths. A non-split
 /// name returns the single path.
 fn discover_shards(first: &Path) -> Result<Vec<PathBuf>> {

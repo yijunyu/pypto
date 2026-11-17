@@ -281,6 +281,7 @@ impl WeightSource for PackageViews<'_> {
                     dims: t.shape.clone(),
                     abs_offset: 0,
                     byte_size: t.nbytes(),
+                    shard: 0,
                 },
             );
         }
@@ -304,6 +305,7 @@ impl WeightSource for PackageViews<'_> {
                         dims: t.shape.clone(),
                         abs_offset: 0,
                         byte_size: t.nbytes(),
+                        shard: 0,
                     },
                 );
             }
@@ -398,6 +400,7 @@ mod tests {
             dims: vec![2, 2],
             abs_offset: 0,
             byte_size: 4,
+            shard: 0,
         };
         assert_eq!(src.dequant_f32(&h).unwrap(), vec![1.0, 2.0, 20.0, 30.0]);
         let raw = src.bytes_for(&h).unwrap();

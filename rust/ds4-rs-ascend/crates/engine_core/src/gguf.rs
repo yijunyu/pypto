@@ -984,6 +984,7 @@ const DEQUANT_ORACLE_TYPES: &[GgmlType] = &[
     GgmlType::Q2_K,
     GgmlType::IQ2_XXS,
     GgmlType::Q8_0,
+    GgmlType::Q4_0,
     GgmlType::I32,
     GgmlType::MXFP4,
 ];
@@ -1098,7 +1099,15 @@ pub struct ModelManifest {
 ///      the trace-equality test).
 ///   3. `Σ tensor_byte_size ≤ DS4_TENSOR_BYTES_LIMIT` (88 GB).
 pub fn validate_ds4_layout(path: &Path) -> Result<ModelManifest> {
-    let g = GgufFile::open(path)?;
+    // Multi-shard GGUFs (e.g. MXFP4) may have all tensors in later shards and
+    // only metadata in shard 1.  Load every shard to get the full tensor list.
+    let shards = crate::glm5_stream::discover_shards_pub(path)?;
+    let mut gguf_files: Vec<GgufFile> = Vec::with_capacity(shards.len());
+    for p in &shards {
+        gguf_files.push(GgufFile::open(p)?);
+    }
+    // Metadata comes from shard 0; tensors come from all shards.
+    let g = &gguf_files[0];
 
     let layout: std::collections::BTreeMap<&str, GgmlType> =
         DS4_Q2_LAYOUT.iter().copied().collect();
@@ -1116,10 +1125,11 @@ pub fn validate_ds4_layout(path: &Path) -> Result<ModelManifest> {
     let mut roles_seen: std::collections::BTreeSet<String> = Default::default();
     let mut total: u64 = 0;
 
-    for t in &g.tensors {
+    for gf in &gguf_files {
+    for t in &gf.tensors {
         let role = classify_tensor(&t.name);
         roles_seen.insert(role.to_string());
-        let bytes = g.tensor_byte_size(t);
+        let bytes = gf.tensor_byte_size(t);
         // `tensor_byte_size` saturates to u64::MAX on a forged dim product, so the
         // running sum must saturate too — a plain `+=` would wrap in release and
         // under-report the total, letting an over-budget/forged file slip the
@@ -1190,6 +1200,7 @@ pub fn validate_ds4_layout(path: &Path) -> Result<ModelManifest> {
             }
         }
     }
+    } // for gf in &gguf_files
 
     // gate and up feed one paired kernel keyed on the (gate, up) tuple. Catch a
     // layer that mixes them HERE, where the message can name the layer, rather than
@@ -1268,8 +1279,18 @@ pub fn validate_ds4_layout(path: &Path) -> Result<ModelManifest> {
                 .find(|t| t.name == "token_embd.weight")
                 .and_then(|t| t.dims.last().map(|d| *d as u32))
         })
+        .or_else(|| {
+            // Multi-shard GGUFs may have token_embd in a later shard and no
+            // explicit vocab_size key.  Fall back to the tokenizer vocabulary
+            // array length, which is always in shard 1.
+            if let Some(MetaValue::Array { len, .. }) = g.get_meta("tokenizer.ggml.tokens") {
+                Some(*len as u32)
+            } else {
+                None
+            }
+        })
         .ok_or_else(|| {
-            anyhow!("missing vocab_size metadata and could not infer from token_embd.weight")
+            anyhow!("missing vocab_size metadata and could not infer from token_embd.weight or tokenizer.ggml.tokens")
         })?;
     let n_experts = meta_u32(
         &g,

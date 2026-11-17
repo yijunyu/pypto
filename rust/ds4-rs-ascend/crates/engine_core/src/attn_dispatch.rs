@@ -6527,7 +6527,8 @@ mod tests {
  let lv = crate::layer_view::LayerView::default();
  let views = crate::layer_view::LayerViews {
  data_offset: 0,
- bytes: crate::layer_view::ByteBuf::Owned(vec![]),
+ shard_bytes: vec![crate::layer_view::ByteBuf::Owned(vec![])],
+ _phantom: (),
  per_layer: vec![lv.clone()],
  global: std::collections::BTreeMap::new(),
  };

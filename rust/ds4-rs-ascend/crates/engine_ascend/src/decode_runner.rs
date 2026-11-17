@@ -35,12 +35,15 @@ pub struct Dims {
 pub struct ExpertInfo {
     pub layer_idx: u32,
     pub ttype: engine_core::gguf::GgmlType,
+    /// (abs_offset, byte_size) within the shard identified by `shard`.
     pub gate: (usize, usize),
     pub up: (usize, usize),
     pub down: (usize, usize),
     pub n_experts: usize,
     pub d_ffn: usize,
     pub d_model: usize,
+    /// Which shard's byte buffer these offsets point into.
+    pub shard: usize,
 }
 
 pub struct DecodeRunner {
@@ -192,73 +195,37 @@ impl DecodeRunner {
         let model = engine_core::decode_step::ComposedModelWeights::from_views(
             &views, &manifest, defaults,
         )?;
-        let g = GgufFile::open(&self.path)?;
-        let ti = g
-            .tensors
-            .iter()
-            .find(|t| t.name == "token_embd.weight")
-            .ok_or_else(|| anyhow!("{}: no token_embd.weight", self.path.display()))?;
-        let n = model.vocab_size * model.d_model;
-        let start = (g.tensor_data_offset + ti.offset) as usize;
-        let bytes: &[u8] = views.bytes.as_ref();
-        let embd: Vec<f32> = match ti.ttype {
-            engine_core::gguf::GgmlType::F32 => bytes[start..start + n * 4]
-                .chunks_exact(4)
-                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                .collect(),
-            engine_core::gguf::GgmlType::F16 => bytes[start..start + n * 2]
-                .chunks_exact(2)
-                .map(|c| {
-                    engine_core::layer_view::f16_bits_to_f32(u16::from_le_bytes([c[0], c[1]]))
-                })
-                .collect(),
-            engine_core::gguf::GgmlType::Q8_0 => {
-                // The MXFP4 export stores token_embd as Q8_0 (34 B per 32 weights). Dequant
-                // once at compose; rows are contiguous, so this is the same block walk the
-                // CPU matvec_q8 reference does.
-                let nb = n / 32;
-                let mut out = vec![0f32; n];
-                let src = &bytes[start..start + nb * 34];
-                for (b, blk) in src.chunks_exact(34).enumerate() {
-                    let d = engine_core::layer_view::f16_bits_to_f32(u16::from_le_bytes([
-                        blk[0], blk[1],
-                    ]));
-                    for i in 0..32 {
-                        out[b * 32 + i] = d * (blk[2 + i] as i8) as f32;
-                    }
-                }
-                out
-            }
-            other => bail!("token_embd is {other:?}; expected F32/F16/Q8_0"),
-        };
+        // Read token_embd through LayerViews — handles multi-shard GGUFs where
+        // the tensor may live in a later shard.
+        let embd_h = views.global.get("embed")
+            .ok_or_else(|| anyhow!("{}: no token_embd.weight (role 'embed') in LayerViews", self.path.display()))?;
+        let embd: Vec<f32> = views.dequant_f32_simple(embd_h)?;
         // Routed-expert locations, per layer: the composed model does not materialise these
         // (600+ GB as f32); the dispatcher's expert provider dequants the SELECTED ones per
-        // call from these mmap ranges instead.
+        // call from these mmap ranges instead. Uses LayerViews handles for multi-shard support.
         let mut experts = Vec::new();
         for li in 0..model.layers.len() {
-            let find = |suffix: &str| -> Option<(engine_core::gguf::GgmlType, usize, usize)> {
-                let name = format!("blk.{li}.ffn_{suffix}_exps.weight");
-                let ti = g.tensors.iter().find(|t| t.name == name)?;
-                let start = (g.tensor_data_offset + ti.offset) as usize;
-                Some((ti.ttype, start, g.tensor_byte_size(ti) as usize))
+            let lv = views.layer(li as u32);
+            let find = |role: &str| -> Option<(engine_core::gguf::GgmlType, usize, usize)> {
+                let h = lv.handles.get(role)?;
+                Some((h.ttype, h.abs_offset as usize, h.byte_size as usize))
             };
-            let (Some(gt), Some(ut), Some(dt)) = (find("gate"), find("up"), find("down")) else {
+            let (Some(gt), Some(ut), Some(dt)) =
+                (find("moe_gate_experts"), find("moe_up_experts"), find("moe_down_experts"))
+            else {
                 continue; // dense layer (layer 0 in some exports) or non-MoE
             };
-            let ti = g
-                .tensors
-                .iter()
-                .find(|t| t.name == format!("blk.{li}.ffn_gate_exps.weight"))
-                .expect("just found");
+            let gate_h = lv.handles.get("moe_gate_experts").expect("just found");
             experts.push(ExpertInfo {
                 layer_idx: li as u32,
                 ttype: gt.0,
                 gate: (gt.1, gt.2),
                 up: (ut.1, ut.2),
                 down: (dt.1, dt.2),
-                n_experts: ti.dims[2] as usize,
-                d_ffn: ti.dims[1] as usize,
-                d_model: ti.dims[0] as usize,
+                n_experts: gate_h.dims[2] as usize,
+                d_ffn: gate_h.dims[1] as usize,
+                d_model: gate_h.dims[0] as usize,
+                shard: gate_h.shard,
             });
             let _ = (dt, ut);
         }
@@ -454,8 +421,8 @@ impl<'r> DecodeSession<'r> {
         // Register the routed-expert tables once. SAFETY: the byte ranges point into
         // views.bytes, owned by the runner's composed tuple, which outlives this session.
         if self.disp.expert_tables_registered() == 0 && !experts.is_empty() {
-            let bytes: &[u8] = views.bytes.as_ref();
             for e in experts {
+                let bytes: &[u8] = views.shard_bytes[e.shard].as_ref();
                 unsafe {
                     self.disp.register_expert_table(
                         e.layer_idx,

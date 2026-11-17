@@ -177,6 +177,8 @@ pub struct TensorHandle {
     pub dims: Vec<u64>,
     pub abs_offset: u64,
     pub byte_size: u64,
+    /// Which shard this tensor lives in (index into `LayerViews::shard_bytes`).
+    pub shard: usize,
 }
 
 impl TensorHandle {
@@ -232,10 +234,12 @@ impl LayerView {
 pub struct LayerViews {
     /// File data offset (`GgufFile::tensor_data_offset`) — added to each
     /// `TensorInfo::offset` to form `TensorHandle::abs_offset`.
+    /// Retained for single-shard compatibility; multi-shard uses per-handle `shard`.
     pub data_offset: u64,
-    /// Backing bytes — owned `Vec<u8>` for unit tests, or a `MAP_PRIVATE`
-    /// mmap of the GGUF for production. Both deref to `&[u8]`.
-    pub bytes: ByteBuf,
+    /// Backing bytes — one per shard. Single-shard has exactly one entry.
+    pub shard_bytes: Vec<ByteBuf>,
+    /// Prevents external construction; use `from_gguf` or `from_gguf_shards`.
+    pub(crate) _phantom: (),
     /// One per layer index in [0, n_layers).
     pub per_layer: Vec<LayerView>,
     /// Global (non-layered) handles: embed, lm_head, final_norm, etc.
@@ -243,12 +247,28 @@ pub struct LayerViews {
 }
 
 impl LayerViews {
+    /// Legacy accessor — returns shard 0's bytes for single-shard compatibility.
+    pub fn bytes(&self) -> &ByteBuf {
+        &self.shard_bytes[0]
+    }
+}
+
+impl LayerViews {
     /// Build views from a parsed GGUF + the underlying byte buffer.
     /// `n_layers` is taken from the manifest; tensors whose name embeds
     /// a `blk.N.` prefix are routed to layer N, everything else goes
     /// into `global`.
+    /// Single-shard constructor (backward-compatible).
     pub fn from_gguf(g: &GgufFile, bytes: impl Into<ByteBuf>, n_layers: u32) -> Result<Self> {
-        let bytes = bytes.into();
+        Self::from_gguf_shards(&[(g, 0_usize)], vec![bytes.into()], n_layers)
+    }
+
+    /// Multi-shard constructor: takes (gguf, shard_index) pairs and their byte buffers.
+    pub fn from_gguf_shards(
+        shards: &[(&GgufFile, usize)],
+        shard_bytes: Vec<ByteBuf>,
+        n_layers: u32,
+    ) -> Result<Self> {
         let mut per_layer: Vec<LayerView> = (0..n_layers)
             .map(|i| LayerView {
                 layer_idx: i,
@@ -257,51 +277,61 @@ impl LayerViews {
             .collect();
         let mut global: BTreeMap<&'static str, TensorHandle> = BTreeMap::new();
 
-        for t in &g.tensors {
-            let role = classify_tensor(&t.name);
-            let layer_idx = parse_blk_idx(&t.name);
-            let handle = TensorHandle {
-                name: t.name.clone(),
-                role,
-                ttype: t.ttype,
-                dims: t.dims.clone(),
-                // Both terms are untrusted u64s from the GGUF header. Saturating
-                // add: a forged `t.offset` near u64::MAX must NOT wrap into a small
-                // in-range `abs_offset` (which would slice valid-but-wrong bytes);
-                // saturating to u64::MAX makes `bytes_for`'s `end > len` check
-                // reject it cleanly. Also avoids a debug-build overflow panic.
-                abs_offset: g.tensor_data_offset.saturating_add(t.offset),
-                byte_size: g.tensor_byte_size(t),
-            };
-            match layer_idx {
-                Some(idx) if idx < n_layers => {
-                    per_layer[idx as usize].handles.insert(role, handle);
-                }
-                Some(idx) => {
-                    bail!("tensor {:?}: blk.{} but n_layers={}", t.name, idx, n_layers);
-                }
-                None => {
-                    global.insert(role, handle);
+        for &(g, shard_idx) in shards {
+            for t in &g.tensors {
+                let role = classify_tensor(&t.name);
+                let layer_idx = parse_blk_idx(&t.name);
+                let handle = TensorHandle {
+                    name: t.name.clone(),
+                    role,
+                    ttype: t.ttype,
+                    dims: t.dims.clone(),
+                    // Both terms are untrusted u64s from the GGUF header. Saturating
+                    // add: a forged `t.offset` near u64::MAX must NOT wrap into a small
+                    // in-range `abs_offset` (which would slice valid-but-wrong bytes);
+                    // saturating to u64::MAX makes `bytes_for`'s `end > len` check
+                    // reject it cleanly. Also avoids a debug-build overflow panic.
+                    abs_offset: g.tensor_data_offset.saturating_add(t.offset),
+                    byte_size: g.tensor_byte_size(t),
+                    shard: shard_idx,
+                };
+                match layer_idx {
+                    Some(idx) if idx < n_layers => {
+                        per_layer[idx as usize].handles.insert(role, handle);
+                    }
+                    Some(idx) => {
+                        bail!("tensor {:?}: blk.{} but n_layers={}", t.name, idx, n_layers);
+                    }
+                    None => {
+                        global.insert(role, handle);
+                    }
                 }
             }
         }
 
         Ok(Self {
-            data_offset: g.tensor_data_offset,
-            bytes,
+            data_offset: shards.first().map(|(g, _)| g.tensor_data_offset).unwrap_or(0),
+            shard_bytes,
+            _phantom: (),
             per_layer,
             global,
         })
     }
 
-    /// One-shot open: mmap the GGUF and build the views. Used by both
-    /// test and production paths — `MAP_PRIVATE` is lazy-paged so a
-    /// header-only build (small GGUF tests) doesn't fault the tail.
+    /// One-shot open: discover shards, mmap each, and build the views.
+    /// `MAP_PRIVATE` is lazy-paged so the multi-hundred-GB DS4 file does
+    /// not fault the tail until a tensor is actually read.
     #[cfg(unix)]
     pub fn open(path: &Path, n_layers: u32) -> Result<Self> {
-        let mmap = MmapSource::open(path)?;
-        let g = GgufFile::open(path)?;
-        Self::from_gguf(&g, ByteBuf::Mmap(mmap), n_layers)
+        let shard_paths = crate::glm5_stream::discover_shards_pub(path)?;
+        let mut gguf_files = Vec::with_capacity(shard_paths.len());
+        let mut shard_bytes = Vec::with_capacity(shard_paths.len());
+        for sp in &shard_paths {
+            gguf_files.push(GgufFile::open(sp)?);
+            shard_bytes.push(ByteBuf::Mmap(MmapSource::open(sp)?));
+        }
+        let shard_refs: Vec<(&GgufFile, usize)> = gguf_files.iter().enumerate().map(|(i, g)| (g, i)).collect();
+        Self::from_gguf_shards(&shard_refs, shard_bytes, n_layers)
     }
 
     /// Fallback for non-Unix builds: read the whole file. Only used by
@@ -325,20 +355,24 @@ impl LayerViews {
     /// spans 74 files and can only OWN what it returns. Returning `Cow::Borrowed` here keeps the
     /// GGUF path allocation-free, and lets one decoder loop serve both containers.
     pub fn bytes_for(&self, h: &TensorHandle) -> Result<std::borrow::Cow<'_, [u8]>> {
+        let buf: &[u8] = self.shard_bytes.get(h.shard)
+            .ok_or_else(|| anyhow!("tensor {:?}: shard {} out of range (have {})", h.name, h.shard, self.shard_bytes.len()))?
+            .as_ref();
         let start = h.abs_offset as usize;
         let end = start
             .checked_add(h.byte_size as usize)
             .ok_or_else(|| anyhow!("byte_size overflow for {:?}", h.name))?;
-        if end > self.bytes.len() {
+        if end > buf.len() {
             bail!(
-                "tensor {:?} byte range {}..{} out of file size {}",
+                "tensor {:?} byte range {}..{} out of shard {} size {}",
                 h.name,
                 start,
                 end,
-                self.bytes.len()
+                h.shard,
+                buf.len()
             );
         }
-        Ok(std::borrow::Cow::Borrowed(&self.bytes[start..end]))
+        Ok(std::borrow::Cow::Borrowed(&buf[start..end]))
     }
 
     /// Dequantize an entire tensor to f32. Supports F32 / F16 directly
@@ -425,6 +459,28 @@ impl LayerViews {
                         let q = blk[2 + k] as i8;
                         out.push(d * q as f32);
                     }
+                }
+                Ok(out)
+            }
+            GgmlType::Q4_0 => {
+                // 18 B per block: f16 d (off 0..2), 16 nibble-packed bytes (off 2..18); 32 weights per block.
+                let n = h.n_elems() as usize;
+                if n % 32 != 0 {
+                    bail!("tensor {:?}: Q4_0 n_elems {} not a multiple of 32", h.name, n);
+                }
+                let n_blocks = n / 32;
+                if raw.len() != n_blocks * 18 {
+                    bail!(
+                        "tensor {:?}: Q4_0 byte size {} != 18×{} blocks",
+                        h.name,
+                        raw.len(),
+                        n_blocks
+                    );
+                }
+                let mut out = Vec::with_capacity(n);
+                for ib in 0..n_blocks {
+                    let f = dequant_q4_0_block(&raw[ib * 18..(ib + 1) * 18]);
+                    out.extend_from_slice(&f);
                 }
                 Ok(out)
             }
@@ -731,10 +787,12 @@ mod tests {
             dims: vec![32],
             abs_offset: 0,
             byte_size: 34,
+            shard: 0,
         };
         let views = LayerViews {
             data_offset: 0,
-            bytes: ByteBuf::Owned(bytes),
+            shard_bytes: vec![ByteBuf::Owned(bytes)],
+            _phantom: (),
             per_layer: vec![],
             global: BTreeMap::new(),
         };
@@ -756,10 +814,12 @@ mod tests {
             dims: vec![33],
             abs_offset: 0,
             byte_size: 68,
+            shard: 0,
         };
         let views = LayerViews {
             data_offset: 0,
-            bytes: ByteBuf::Owned(vec![0u8; 68]),
+            shard_bytes: vec![ByteBuf::Owned(vec![0u8; 68])],
+            _phantom: (),
             per_layer: vec![],
             global: BTreeMap::new(),
         };
@@ -773,7 +833,8 @@ mod tests {
         };
         let views = LayerViews {
             data_offset: 0,
-            bytes: ByteBuf::Owned(vec![0u8; 33]),
+            shard_bytes: vec![ByteBuf::Owned(vec![0u8; 33])],
+            _phantom: (),
             per_layer: vec![],
             global: BTreeMap::new(),
         };
@@ -792,10 +853,12 @@ mod tests {
             dims: vec![1, 256],
             abs_offset: 0,
             byte_size: 66,
+            shard: 0,
         };
         let views = LayerViews {
             data_offset: 0,
-            bytes: ByteBuf::Owned(vec![0u8; 66]),
+            shard_bytes: vec![ByteBuf::Owned(vec![0u8; 66])],
+            _phantom: (),
             per_layer: vec![],
             global: BTreeMap::new(),
         };
@@ -834,6 +897,7 @@ mod tests {
                 dims: vec![1],
                 abs_offset: 0,
                 byte_size: 2,
+                shard: 0,
             },
         );
         assert!(lv.is_compressed());

@@ -61,45 +61,66 @@ pub struct ExpertShape {
     pub n_experts: u64,
 }
 
-pub struct WeightSource {
+/// Per-shard file handle and parsed GGUF header.
+struct ShardFile {
     file: File,
     gguf: GgufFile,
-    index: HashMap<String, usize>,
+}
+
+/// Index entry pointing a tensor name to its shard and tensor-list position.
+struct TensorLoc {
+    shard: usize,
+    tensor_idx: usize,
+}
+
+pub struct WeightSource {
+    shards: Vec<ShardFile>,
+    index: HashMap<String, TensorLoc>,
 }
 
 impl WeightSource {
     pub fn open(path: &Path) -> Result<Self> {
-        let gguf =
-            GgufFile::open(path).map_err(|e| anyhow!("open {}: {e}", path.display()))?;
-        let file = File::open(path).with_context(|| format!("reopen {}", path.display()))?;
-        let index = gguf
-            .tensors
-            .iter()
-            .enumerate()
-            .map(|(i, t)| (t.name.clone(), i))
-            .collect();
-        Ok(Self { file, gguf, index })
+        let shard_paths = engine_core::glm5_stream::discover_shards_pub(path)?;
+        let mut shards = Vec::with_capacity(shard_paths.len());
+        let mut index = HashMap::new();
+        for (si, sp) in shard_paths.iter().enumerate() {
+            let gguf = GgufFile::open(sp)
+                .map_err(|e| anyhow!("open {}: {e}", sp.display()))?;
+            let file = File::open(sp)
+                .with_context(|| format!("reopen {}", sp.display()))?;
+            for (ti, t) in gguf.tensors.iter().enumerate() {
+                index.insert(t.name.clone(), TensorLoc { shard: si, tensor_idx: ti });
+            }
+            shards.push(ShardFile { file, gguf });
+        }
+        Ok(Self { shards, index })
     }
 
+    /// Metadata comes from shard 0.
     pub fn gguf(&self) -> &GgufFile {
-        &self.gguf
+        &self.shards[0].gguf
     }
 
     pub fn find(&self, name: &str) -> Result<&TensorInfo> {
-        let i = *self
+        let loc = self
             .index
             .get(name)
             .ok_or_else(|| anyhow!("tensor {name} not in this GGUF"))?;
-        Ok(&self.gguf.tensors[i])
+        Ok(&self.shards[loc.shard].gguf.tensors[loc.tensor_idx])
     }
 
-    /// Read a byte range of a tensor's data.
+    /// Read a byte range of a tensor's data from the correct shard.
     ///
     /// Range-checked against the tensor's own size, not just the file's: a wrong shape
     /// assumption would otherwise read a neighbouring tensor and produce plausible garbage,
     /// which is the failure mode this whole effort keeps meeting.
     fn read_span(&self, t: &TensorInfo, rel_off: u64, len: u64) -> Result<Vec<u8>> {
-        let total = self.gguf.tensor_byte_size(t);
+        let loc = self
+            .index
+            .get(&t.name)
+            .ok_or_else(|| anyhow!("{}: tensor not indexed", t.name))?;
+        let sf = &self.shards[loc.shard];
+        let total = sf.gguf.tensor_byte_size(t);
         let end = rel_off
             .checked_add(len)
             .ok_or_else(|| anyhow!("{}: span overflow", t.name))?;
@@ -109,7 +130,7 @@ impl WeightSource {
                 t.name
             );
         }
-        let abs = self
+        let abs = sf
             .gguf
             .tensor_data_offset
             .checked_add(t.offset)
@@ -119,14 +140,14 @@ impl WeightSource {
         #[cfg(unix)]
         {
             use std::os::unix::fs::FileExt;
-            self.file
+            sf.file
                 .read_exact_at(&mut buf, abs)
                 .with_context(|| format!("{}: read {len} B at {abs}", t.name))?;
         }
         #[cfg(not(unix))]
         {
             use std::io::{Read, Seek, SeekFrom};
-            let mut f = &self.file;
+            let mut f = &sf.file;
             f.seek(SeekFrom::Start(abs))?;
             f.read_exact(&mut buf)?;
         }
@@ -213,7 +234,7 @@ impl WeightSource {
             .expert_shape(0, ExpertRole::Up)
             .map(|_| ())
             .ok()
-            .and_then(|_| engine_core::gguf::meta_u32(&self.gguf, &["deepseek2.attention.key_length"]))
+            .and_then(|_| engine_core::gguf::meta_u32(self.gguf(), &["deepseek2.attention.key_length"]))
             .unwrap_or(512) as u64;
         let base = Geometry::ds4_flash(layout);
         Ok(Geometry {
@@ -234,7 +255,7 @@ impl WeightSource {
         let mut n = 0;
         for role in ExpertRole::ALL {
             let t = self.find(&role.tensor_name(layer))?;
-            n += self.gguf.tensor_byte_size(t);
+            n += self.gguf().tensor_byte_size(t);
         }
         Ok(n)
     }
