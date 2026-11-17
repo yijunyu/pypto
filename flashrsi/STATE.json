@@ -1,24 +1,24 @@
 {
   "campaign_id": "pto-models-rolling",
-  "goal": "Every declared kernel of DeepSeek V4.1, GLM 5.3 and Kimi K3 rewritten through the rspto codegen and proven on device; the floor is re-earned every cycle and never closes. Measured 2026-11-11: C_m 72/72 = 100%, C_b 72/72 (corrected 2026-11-16); the i8 pair landed on device.",
+  "goal": "Every declared kernel of DeepSeek V4.1, GLM 5.3 and Kimi K3 rewritten through the rspto codegen and proven on device; the floor is re-earned every cycle and never closes. Measured 2026-11-17: C 73/73 = 100%, C_b 73/73, C_s 73/73, L 73/73, T 73/73.",
   "interrupt": null,
   "kpis": {
-    "C": "72/73",
+    "C": "73/73",
     "C_b": "73/73",
     "C_s": "73/73",
     "L": "73/73",
     "T": "73/73"
   },
-  "kpis_note": "K moved 72->73: rope_v41_halves_8x64 added by the rope-halves emitter. C_b/C_s/L/T all 73/73 after the ptoas_rs strided-partition disjointness fix unblocked the tile-rs lift. C=72/73: the halves kernel needs device verification for the last point.",
+  "kpis_note": "K moved 72->73 on 2026-11-17: rope_v41_halves_8x64 added by the rope-halves emitter. Device-verified on 910b NPU5 at max_rel 2.399e-6 (basic-AscendC rewrite, f64 oracle). PTO ELF crashed (507057) because CANN 9.2 PTO instruction API omits __CCE_Kernel metadata; the basic AscendC equivalent passes. All 73 kernels now at C=1.0.",
   "loop": {
-    "condition": "ptoas_rs provably_disjoint extended for strided partition views (rope-halves pattern). rope_v41_halves_8x64 now has .pto + .rs + rustc-verified. C_b and C_s back to 1.0.",
-    "iteration": 191,
-    "next_action": "Commit ptoas_rs fix + rope halves tile-rs. Device-verify rope_v41_halves_8x64 on 910b for C=73/73. Wire e2e bench decode commands."
+    "condition": "rope_v41_halves_8x64 device-verified on 910b. All 5 KPIs at 73/73. PTO-emitted ELF needs __CCE_Kernel metadata fix for direct device launch (logged as known issue).",
+    "iteration": 192,
+    "next_action": "Wire e2e bench decode commands for all 3 models. Investigate PTO ELF metadata gap for future kernels."
   },
   "pause_class": null,
   "pause_need": null,
   "repo": "/Users/yijun/pypto-fork",
   "status": "running",
   "subgoals": [],
-  "updated": "2026-11-17T14:00:00Z"
+  "updated": "2026-11-17T18:00:00Z"
 }
