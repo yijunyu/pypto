@@ -9,16 +9,16 @@
     "L": "73/73",
     "T": "73/73"
   },
-  "kpis_note": "All 73 kernels at C=1.0. Device-verified totals: DS4 16/18, GLM 27/27, K3 28/28 = 71/73 device_check. Remaining DS4: gemm_i8 x2 (emitter refuses __tile_matmul_i8_acc_i32_dequant_f16). E2E decode commands wired for all 3 models but E axis 0/3 (not instrumented).",
+  "kpis_note": "All 73 kernels at C=1.0. Device-verified totals: DS4 18/18, GLM 27/27, K3 28/28 = 73/73 device_check. ALL KERNELS DEVICE-VERIFIED. E2E decode commands wired for all 3 models but E axis 0/3 (not instrumented).",
   "loop": {
-    "condition": "E2E bench commands wired. NPUs 5-7 free (62GB HBM each), 0-3 running VLLM. DS4 gemm_i8 blocked on missing emitter arm for i8 acc i32 dequant f16. No torch-ascend baseline arm.",
-    "iteration": 195,
-    "next_action": "DS4 gemm_i8 x2: either implement the __tile_matmul_i8_acc_i32_dequant_f16 emitter arm, or write basic AscendC i8 cube kernels by hand. Or: build torch-ascend baseline commands for E axis."
+    "condition": "All 73 kernels device-verified. E2E bench commands wired. NPUs 5-7 free (62GB HBM each), 0-3 running VLLM. No torch-ascend baseline arm.",
+    "iteration": 196,
+    "next_action": "E axis: build torch-ascend baseline commands for the 3 models' decode benchmarks, or advance another metric."
   },
   "pause_class": "load",
   "pause_need": "DS4 MXFP4 full decode needs 4+ NPUs (110GB model). NPUs 0-3 occupied by VLLM. NPUs 5-7 available for single-kernel verification.",
   "repo": "/Users/yijun/pypto-fork",
   "status": "running",
   "subgoals": [],
-  "updated": "2026-11-17T23:30:00Z"
+  "updated": "2026-11-17T23:45:00Z"
 }

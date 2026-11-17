@@ -37,7 +37,7 @@
     "ascendc_refused": 7,
     "tile_rs_refused": 11,
     "reshaped": 1,
-    "device_verified": 16,
+    "device_verified": 18,
     "device_verified_what_it_counts": "COUNTS rows in THIS corpus carrying a device_check with no outstanding attribution caveat, of any date. It is NOT the migration campaign's device-verified count, and as of 2026-11-08 the two differ by exactly 13 across the four corpora -- 46 rows here against 33 banked -- with every one of the 13 accounted for: 10 are in the `engine` corpus, which is outside the campaign's K=72 scope (deepseek_v41, glm_5_3, kimi_k3) and so is never banked by it; the other 3 are kimi_k3's SiTU gate/up rows, which reproduce their recorded max_rel 4.892e-06 exactly and are held back only because that figure meets the 1e-5 this row declares and not the 1e-6 the campaign's tolerance table assigns to f32_elementwise. See each of those rows' device_check_tolerance_conflict_2026_11_08. A row here claims `this kernel was observed correct on device`; a campaign `verified` record additionally claims `these exact bytes were, at the campaign's own tolerance`. The 2026-11-08 sweep is what made the second claim checkable: 13 artefacts across the tree did not derive from their own .tile, and until model_corpora_ascendc_matches_its_emitter.rs landed, only bench/playground16 was gated."
   },
   "kernels": {
@@ -130,6 +130,8 @@
       "ascendc": "ascendc/gemm_i8_v41_16x5120x2304.cpp",
       "ascendc_refused": "mlir_to_cpp has no arm for `__tile_matmul_i8_acc_i32_dequant_f16`; implemented: __tile_matmul_f32, __tile_matmul_transposed_f32, __tile_matmul_cube, __tile_matmul_f16, __tile_matmul_transposed_f16. Emitting it would sile",
       "tile_rs_refused": "refused bench/deepseek_v41/pto/gemm_i8_v41_16x5120x2304.pto: `bm_gemm_i8_16_5120_2304_aic` and `bm_gemm_i8_16_5120_2304_aiv` are the cube and vector halves of ONE kernel, linked by a          cross-core FIFO, and the til",
+      "ascendc_sha256_16": "afa30ee519a54852",
+      "device_check": "PASS NPU5 910B2 2026-11-17, 3/3 reps, worst_rel=4.880e-04",
       "tile_rs": "tile-rs/gemm_i8_v41_16x5120x2304.rs",
       "tile_rs_sha256_16": "ec542aeb404d5d09"
     },
@@ -148,6 +150,8 @@
         "why": "the capture passes 6 operands where the i8 dequant matmul declares 7, dropping `scale: *const f32`. At 6 the blocked-matmul pre-pass cannot read the shape, so the emitter blamed one of our own passes (`detect_blocked_matmul_loads must mark i8 matmul inputs`). With the call corrected the true constraint appears and it is the part's: on the 910B2 cube M must be a multiple of 16, so this decode shape needs the padded M=16 form the corpus already carries."
       },
       "pto_refused_rediagnosed_2026_11_09": "WAS: matmul_i8: both operand loads must be deferred for blocked emit (a.deferred=false, b.deferred=false); detect_blocked_matmul_loads must mark i8 matmul inputs -- a MISDIAGNOSIS. The .tile call carries six args to the seven-arg dequant form, so `%m` was read as the scale pointer, `%k` as M, `%n` as K and N became 0; detect_blocked_matmul_loads requires seven args too and had correctly skipped the line. The emitter now checks arity before any positional read, and the refusal names the call.",
+      "ascendc_sha256_16": "208804d34c335314",
+      "device_check": "PASS NPU5 910B2 2026-11-17, 3/3 reps, worst_rel=4.880e-04",
       "tile_rs": "tile-rs/gemm_i8_v41_1x5120x2304.rs",
       "tile_rs_sha256_16": "06163228c3efaa34",
       "pto_sha256_16": "cb15867206126b78"

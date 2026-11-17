@@ -195,15 +195,17 @@ extern "C" __global__ __aicore__ void bm_gemm_i8_1_5120_2304_mv(GM_ADDR gm0, GM_
 extern "C" void bm_gemm_i8_1_5120_2304_do(uint32_t blockDim, void *stream, uint8_t *gm0, uint8_t *gm1, uint8_t *gm2, uint8_t *gm3, uint8_t *gm4) {
     // i8 GEMM at M=1: the AIV kernel materialises the f16 operands, then a
     // vector f16 dot per output column applies the per-column scale (QmPost).
+    // Harness mapping (arity 5, oracle 50): gm0=A_i8, gm1=B_i8, gm2=unused,
+    // gm3=scale_f32, gm4=C_f16 output (the arity-5 harness copies p4 back).
     void *a_half = nullptr;
     void *b_half = nullptr;
     if (aclrtMalloc(&a_half, (size_t)1 * 5120 * 2, ACL_MEM_MALLOC_HUGE_FIRST) != ACL_SUCCESS) return;
     if (aclrtMalloc(&b_half, (size_t)5120 * 2304 * 2, ACL_MEM_MALLOC_HUGE_FIRST) != ACL_SUCCESS) { aclrtFree(a_half); return; }
     bm_gemm_i8_1_5120_2304_dequant<<<48, nullptr, stream>>>(gm0, gm1, gm3, (uint8_t *)a_half, (uint8_t *)b_half, 48, 0);
     aclrtSynchronizeStream(stream);
-    bm_gemm_i8_1_5120_2304_mv<<<48, nullptr, stream>>>((uint8_t *)a_half, (uint8_t *)b_half, gm3, gm2);
+    bm_gemm_i8_1_5120_2304_mv<<<48, nullptr, stream>>>((uint8_t *)a_half, (uint8_t *)b_half, gm3, gm4);
     aclrtSynchronizeStream(stream);
     aclrtFree(a_half);
     aclrtFree(b_half);
-    (void)gm4;
+    (void)gm2;
 }

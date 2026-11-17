@@ -77,7 +77,7 @@ public:
               mp.isBias = (k0 != 0);
               mp.cmatrixSource = false;
               mp.cmatrixInitVal = (k0 == 0);
-              AscendC::Mmad(c1[g * MPAD * F], a2r, b2r, mp);
+              AscendC::Mmad(c1[g * MPAD], a2r, b2r, mp);
               AscendC::PipeBarrier<PIPE_ALL>();
               qB2.FreeTensor(b2r);
             }
@@ -95,7 +95,7 @@ public:
             fp.reluEn = false;
             fp.quantPre = QuantMode_t::F322F16;
             AscendC::Fixpipe<half, float, AscendC::CFG_ROW_MAJOR>(
-                cGM[(int64_t)n0 + g], c1r[g * MPAD * F], fp);
+                cGM[(int64_t)n0 + g], c1r[g * MPAD], fp);
           }
           qCO1.FreeTensor(c1r);
         }
@@ -224,17 +224,19 @@ extern "C" void bm_gemm_i8_16_5120_2304_do(uint32_t blockDim, void *stream, uint
     // i8 GEMM as TWO kernels: an AIV kernel materialises the f16 operands,
     // the verified f16 blocked cube runs, then the same AIV kernel applies the
     // per-column scale to the f16 result. No FixPipe deq tensor, no C2V.
+    // Harness mapping (arity 5, oracle 50): gm0=A_i8, gm1=B_i8, gm2=unused,
+    // gm3=scale_f32, gm4=C_f16 output (the arity-5 harness copies p4 back).
     void *a_half = nullptr;
     void *b_half = nullptr;
     if (aclrtMalloc(&a_half, (size_t)16 * 5120 * 2, ACL_MEM_MALLOC_HUGE_FIRST) != ACL_SUCCESS) return;
     if (aclrtMalloc(&b_half, (size_t)5120 * 2304 * 2, ACL_MEM_MALLOC_HUGE_FIRST) != ACL_SUCCESS) { aclrtFree(a_half); return; }
     bm_gemm_i8_16_5120_2304_dequant<<<48, nullptr, stream>>>(gm0, gm1, gm3, (uint8_t *)a_half, (uint8_t *)b_half, 48, 0);
     aclrtSynchronizeStream(stream);
-    bm_gemm_i8_16_5120_2304<<<blockDim, nullptr, stream>>>((uint8_t *)a_half, (uint8_t *)b_half, gm2);
+    bm_gemm_i8_16_5120_2304<<<blockDim, nullptr, stream>>>((uint8_t *)a_half, (uint8_t *)b_half, gm4);
     aclrtSynchronizeStream(stream);
-    bm_gemm_i8_16_5120_2304_dequant<<<48, nullptr, stream>>>(gm0, gm1, gm3, gm2, gm2, 48, 1);
+    bm_gemm_i8_16_5120_2304_dequant<<<48, nullptr, stream>>>(gm0, gm1, gm3, gm4, gm4, 48, 1);
     aclrtSynchronizeStream(stream);
     aclrtFree(a_half);
     aclrtFree(b_half);
-    (void)gm4;
+    (void)gm2;
 }

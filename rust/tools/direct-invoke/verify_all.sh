@@ -151,6 +151,13 @@ deepseek_v41/ascendc/quant_i8_v41_8x5120                 dav-2201 bm_quant_i8_8_
 # CO1 buffer index fixed: g*MPAD not g*MPAD*F.
 deepseek_v41/ascendc/gemm_f16_lmhead_v41_16x5120x12928    dav-c220 bm_gemm_f16_16_5120_12928_do    33095680 3 48 1e-3f 1e-3 1 16 5120 12928
 deepseek_v41/ascendc/gemm_f16_lmhead_v41_16x5120x16160    dav-c220 bm_gemm_f16_16_5120_16160_do    41369600 3 48 1e-3f 1e-3 1 16 5120 16160
+# i8 GEMM with per-column dequant (oracle 50, C = (A_i8 * B_i8) * scale_f32 → f16).
+# Verified 2026-11-17 on 910B2 dav-c220 (combined AIC+AIV), worst_rel < 5e-4.
+# M=16: 3-stage — AIV cast i8→f16, cube matmul, AIV scale apply. CO1 index fixed.
+# M=1: 2-stage — AIV cast i8→f16, vector matvec with scale. No cube (M < 16).
+# Launcher writes output to gm4 (the arity-5 harness copies p4 back to c).
+deepseek_v41/ascendc/gemm_i8_v41_16x5120x2304    dav-c220 bm_gemm_i8_16_5120_2304_do    2949120 5 50 1e-3f 1e-3 1 16 5120 2304
+deepseek_v41/ascendc/gemm_i8_v41_1x5120x2304     dav-c220 bm_gemm_i8_1_5120_2304_do     2949120 5 50 1e-3f 1e-3 1 1 5120 2304
 # The four /prim/ probe rows were REMOVED 2026-11-10: their .cpp files no longer
 # exist (bench/engine/prim is gone, reverted with the f16 copy playground), so every
 # full run counted four phantom FAILs against a corpus that no longer has them.
