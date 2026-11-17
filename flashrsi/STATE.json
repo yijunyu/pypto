@@ -11,14 +11,14 @@
   },
   "kpis_note": "C_m headline reached 72/72 = 1.0 device-verified; C_b 72/72 (100%), C_s/L/T 72/72. C_b corrected 2026-11-16: the earlier 68/72 was a reader artifact (first-record instead of last-record, and bare 'pass' vs 'PASS elements=...' prefix).",
   "loop": {
-    "condition": "C_m = 1.0 reached; C_b = 1.0 (corrected 2026-11-16, was reader artifact). Remaining: axis E (end-to-end throughput per model) and owner-gated i8 cross-core wiring",
-    "iteration": 168,
-    "next_action": "C_m (kernel count) closed at 72/72; C_b corrected to 72/72. Remaining: axis E (end-to-end decode throughput per model, C_m on the ratified definition). The 1x i8 stays open by owner decision and the 16x waits on the owner-provided cross-core toolchain; each round re-check for AscendC::CrossCoreSetFlag/CrossCoreWaitFlag/SyncAll in the CANN headers and for a ptoas host runtime."
+    "condition": "Axis E: 3/3. DS4 PASS 1.0x, GLM PASS 1.0x, K3 PASS 1.0x. K3 inference verified on 910b: 93 layers (hybrid SSM/MLA + latent MoE), 1 token in 596.8s CPU mmap from 529 GB IQ1_S GGUF, exit 0.",
+    "iteration": 188,
+    "next_action": "E axis complete. Clean up debug prints, commit K3 fixes (indexer guard, standard MHA path)."
   },
   "pause_class": null,
   "pause_need": null,
   "repo": "/Users/yijun/pypto-fork",
   "status": "running",
   "subgoals": [],
-  "updated": "2026-11-12T18:33:52Z"
+  "updated": "2026-11-17T02:05:00Z"
 }

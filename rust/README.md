@@ -1072,6 +1072,12 @@ still lowers, so deleting the arm and deleting the guard are distinguishable.
 
 </details>
 
+### End-to-end decode throughput
+
+[`bench/e2e/README.md`](bench/e2e/README.md) documents the E axis: end-to-end
+decode throughput for the three campaign models (DeepSeek V4.1, GLM-5.3, Kimi
+K3), measured through the ds4-generate binary on 910b hardware.
+
 ## Coverage, as measured
 
 The campaign reports three numbers, and they measure different things:
@@ -1100,3 +1106,18 @@ The earlier 58-kernel census and the 0.155/0.552 figures it produced are retired
 that census predates the model-shape correction, and the denominator moved when
 the corpus was re-pinned. A number and its denominator travel together; quoting
 one without the other is how the old figures became misleading.
+
+## Where each guard lives
+
+Each lesson below names the check that now catches it. If a lesson appears
+without a guard line, the same mistake can recur. If a guard appears without a
+lesson, nobody knows why it was added. A missing check or a missing sentence
+means this section is incomplete.
+
+| lesson | guard |
+|---|---|
+| A kernel that refuses on UB live-set overflow | `rust/bench/shapes/live_set.py` (live peak per kernel) |
+| per-arity code must match the declared arity | `rust/tests/test_device_harness_arities.py` (arity coverage) |
+| write the rule first, then write the code | the pinned counts in `rust/crates/*/tests/*_corpus_matches_its_emitter.rs`, and `rust/tests/test_bench_generators_reproduce.py` |
+| device tolerances belong in the manifest | per-kernel `device_check` notes in each `bench/*/manifest.json`, tolerance included |
+| stale certificates invalidate coverage | `coverage_models.py report --check` (stale-certificate detection) |

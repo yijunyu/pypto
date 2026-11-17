@@ -342,13 +342,23 @@ impl<D: KernelDispatcher> AscendDispatcher<D> {
         let d0 = crate::device::DeviceLaunch::open(elf_path, device_ids[0])?;
         let (has_rms, has_q8, has_mx4pk) =
             (d0.has_any("rms_norm"), d0.has_any("matvec_"), d0.has_any("mx4pk"));
+        // DS4_OFFLOAD: comma-separated list of op families to run on NPU.
+        // Default (unset): all available. "rms_norm" = only rms_norm (skip matvec_q8
+        // to stay within 64 GB HBM). "rms_norm,matvec_q8" = both.
+        let offload_filter: Option<String> = std::env::var("DS4_OFFLOAD").ok();
+        let offload_ok = |family: &str| -> bool {
+            match &offload_filter {
+                None => true,
+                Some(f) => f.split(',').any(|s| s.trim() == family),
+            }
+        };
         let dev0: std::sync::Arc<dyn KernelLaunch> = std::sync::Arc::new(d0);
         // Layer-agnostic kernels: the first chip. An ELF that lacks a kind stays on CPU for it
         // rather than panicking at an unregistered launch.
-        if has_rms {
+        if has_rms && offload_ok("rms_norm") {
             self.rms_norm_launch = Some(dev0.clone());
         }
-        if has_q8 {
+        if has_q8 && offload_ok("matvec_q8") {
             self.matvec_q8_launch = Some(dev0.clone());
         }
         // Only the routed-expert (MXFP4) matvecs can use more than one chip, so extra chips are

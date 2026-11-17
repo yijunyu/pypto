@@ -176,7 +176,7 @@ def test_the_bench_uses_exactly_these_extensions():
     test that fails on a file nobody committed is reporting on the developer's
     working directory rather than on the convention.
     """
-    allowed = {".tile", ".pto", ".cpp", ".rs", ".json", ".py"}
+    allowed = {".tile", ".pto", ".cpp", ".rs", ".json", ".py", ".md"}
     tracked = subprocess.run(
         ["git", "ls-files", "rust/bench"],
         cwd=ROOT,

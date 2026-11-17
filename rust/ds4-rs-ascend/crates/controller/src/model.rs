@@ -46,11 +46,44 @@ pub fn known(name: &str) -> Result<&'static ModelSpec> {
             "DeepSeek-V4-Flash-MXFP4-00002-of-00002.gguf",
         ],
     };
+    const GLM53: ModelSpec = ModelSpec {
+        canonical: "glm-5.3-flash",
+        weight_globs: &[
+            "GLM-5.3-Flash-Q2_K_S-00001-of-00002.gguf",
+            "GLM-5.3-Flash-Q4_K-00001-of-00002.gguf",
+            "GLM-5.3-Flash-Q2_K-00001-of-00002.gguf",
+        ],
+        hf_repo: "ggml-org/GLM-5.3-Flash-GGUF",
+        hf_files: &[
+            "GLM-5.3-Flash-Q2_K_S-00001-of-00002.gguf",
+            "GLM-5.3-Flash-Q2_K_S-00002-of-00002.gguf",
+        ],
+    };
+    const KIMI_K3: ModelSpec = ModelSpec {
+        canonical: "kimi-k3",
+        weight_globs: &[
+            // IQ1_S is the smallest supported quant (~567 GB); prefer it over MXFP4 (1.56 TB).
+            "Kimi-K3-IQ1_S-00001-of-00094.gguf",
+            "Kimi-K3-896x60B-MXFP4_MOE-00001-of-00034.gguf",
+        ],
+        hf_repo: "GrEarl/Kimi-K3-GGUF-IQ1_S",
+        hf_files: &[
+            // 94 shards, ~6 GB each except first (668 MB metadata) and last (1.9 GB).
+            // Total ~567 GB. Downloaded via scripts/fetch_k3.sh.
+            "Kimi-K3-IQ1_S-00001-of-00094.gguf",
+        ],
+    };
     let n = name.to_ascii_lowercase();
     if n.contains("deepseek") || n == "ds4" || n == "ds4-flash" {
         Ok(&DS4)
+    } else if n.contains("glm") || n == "glm53" || n == "glm-5.3" {
+        Ok(&GLM53)
+    } else if n.contains("kimi") || n.contains("k3") {
+        Ok(&KIMI_K3)
     } else {
-        bail!("unknown model {name:?}; this controller places deepseek-v4-flash")
+        bail!(
+            "unknown model {name:?}; known: deepseek-v4-flash, glm-5.3-flash, kimi-k3"
+        )
     }
 }
 
@@ -68,7 +101,7 @@ fn search_dirs(explicit: Option<&str>) -> Vec<PathBuf> {
     if let Ok(env) = std::env::var("DS4_MODEL_DIR") {
         v.push(PathBuf::from(env));
     }
-    for p in ["/data/models", "/data0/models", "/data/yuyijun/models", "/data/yuyijun/ds4-mxfp4"]
+    for p in ["/data/models", "/data0/models", "/data0", "/data0/glm53-gguf", "/data0/kimi-k3-gguf", "/data/yuyijun/models", "/data/yuyijun/ds4-mxfp4"]
     {
         v.push(PathBuf::from(p));
     }

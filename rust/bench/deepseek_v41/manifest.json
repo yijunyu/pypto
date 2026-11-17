@@ -46,7 +46,6 @@
       "pto": "pto/argmax_v41_8x129280.pto",
       "pto_refused": "mlir_to_pto has no arm for `__tile_argmax_rows_i32`; the AscendC per-row arm carries this kernel. Its .pto is NOT claimed.",
       "ascendc": "ascendc/argmax_v41_8x129280.cpp",
-      "tile_rs_refused": "no PTO to lift",
       "searched": {
         "tile": "searched/argmax_v41_8x129280.tile",
         "chose": "%cl = 1280",
@@ -71,7 +70,6 @@
       "pto": "pto/argmax_v41_8x131072_pad.pto",
       "pto_refused": "mlir_to_pto has no arm for `__tile_argmax_rows_i32`; the AscendC per-row arm carries this kernel. Its .pto is NOT claimed.",
       "ascendc": "ascendc/argmax_v41_8x131072_pad.cpp",
-      "tile_rs_refused": "no PTO to lift",
       "searched": {
         "tile": "searched/argmax_v41_8x131072_pad.tile",
         "chose": "%cl = 2048",
@@ -139,7 +137,6 @@
       "pto_refused": "matmul_i8: call has 6 argument(s); `matmul_i8` takes 7 -- (dst, a, b, scale, m, k, n). A short call is NOT read as a shorter form here: the shape operands are positional, so the missing one would silently become 0 and the failure would surface later under a different name. Fix the call in the .tile source.",
       "ascendc": "ascendc/gemm_i8_v41_1x5120x2304.cpp",
       "ascendc_refused": "mlir_to_cpp has no arm for `__tile_matmul_i8_acc_i32_dequant_f16`; implemented: __tile_matmul_f32, __tile_matmul_transposed_f32, __tile_matmul_cube, __tile_matmul_f16, __tile_matmul_transposed_f16. Emitting it would sile",
-      "tile_rs_refused": "no PTO to lift",
       "searched": null,
       "search_found_nothing": "every candidate tiling was refused too. The bound is not a tile extent: see pto_refused above, which names a structural constraint (an N multiple, or an operand-load form) that a tiling search cannot move.",
       "reshaped": {

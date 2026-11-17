@@ -96,6 +96,9 @@ pub struct DefaultsGlm5 {
     pub routed_scaling_factor: f32,
     pub norm_topk_prob: bool,
     pub first_k_dense_replace: usize,
+    /// K3 latent-MoE: experts run in a reduced dimension (3584 for K3).
+    /// 0 means experts use `hidden_size` directly (GLM/DS4).
+    pub expert_latent_dim: usize,
     pub scoring_func: ScoringFunc,
     // Indexer (DSA)
     pub index_n_heads: usize,
@@ -143,6 +146,7 @@ impl DefaultsGlm5 {
             routed_scaling_factor: 2.5,
             norm_topk_prob: true,
             first_k_dense_replace: 1,
+            expert_latent_dim: 0,
             scoring_func: ScoringFunc::Sigmoid,
             index_n_heads: 4,
             index_head_dim: 16,
@@ -282,25 +286,21 @@ impl DefaultsGlm5 {
             &ks("leading_dense_block_count"),
             0,
         );
+        let expert_latent_dim = u_opt(&ks("expert_latent_length"), 0);
         let routed_scaling_factor = meta_f32(g, &ks("expert_weights_scale")).unwrap_or(1.0);
-        let norm_topk_prob = matches!(
-            g.get_meta("glm-dsa.expert_weights_norm"),
-            Some(MetaValue::Bool(true))
-        ) || meta_u32(g, &ks("expert_weights_norm")) == Some(1);
+        // K3 stores this as bool, GLM-DSA as u32; check both forms.
+        let norm_topk_prob = kf("expert_weights_norm").iter().any(|k| {
+            matches!(g.get_meta(k), Some(MetaValue::Bool(true)))
+        }) || meta_u32(g, &ks("expert_weights_norm")) == Some(1);
         // expert_gating_func: 2 == sigmoid (noaux_tc). GLM-DSA is always sigmoid;
         // we surface the key for forward-compat but default to Sigmoid regardless.
         let _gating = meta_u32(g, &ks("expert_gating_func"));
         let scoring_func = ScoringFunc::Sigmoid;
 
-        let index_n_heads = u(
-            &ks("attention.indexer.head_count"),
-            "indexer.head_count",
-        )?;
-        let index_head_dim = u(
-            &ks("attention.indexer.key_length"),
-            "indexer.key_length",
-        )?;
-        let index_topk = u(&ks("attention.indexer.top_k"), "indexer.top_k")?;
+        // K3 has no DSA indexer — default to 0 (disables the indexer path).
+        let index_n_heads = u_opt(&ks("attention.indexer.head_count"), 0);
+        let index_head_dim = u_opt(&ks("attention.indexer.key_length"), 0);
+        let index_topk = u_opt(&ks("attention.indexer.top_k"), 0);
 
         // THE FILE DOES NOT STATE A ROPE FREQUENCY. `glm-meta` for GLM-5.3-Flash-Q2 carries
         // `attention.rope_dimension_count` and no `rope.freq_base` at all, so this is a DEFAULT, not a
@@ -335,6 +335,7 @@ impl DefaultsGlm5 {
             routed_scaling_factor,
             norm_topk_prob,
             first_k_dense_replace,
+            expert_latent_dim,
             scoring_func,
             index_n_heads,
             index_head_dim,

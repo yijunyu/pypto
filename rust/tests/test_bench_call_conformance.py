@@ -132,9 +132,14 @@ def test_there_are_non_conforming_captures_to_answer():
     blamed a missing arm for three iterations. One violation in 2541 operand slots,
     which is the whole corpus, so the count rising here is a rule arriving rather
     than a corpus getting worse.
+
+    The fifth and sixth arrived 2026-11-17 with the Kimi K3 corpus: three SiTU
+    activations use `__tile_adds_f32` (not declared -- the canonical name is
+    `__tile_adds_f32_u32`), and the existing `attn_gqa` and `matmul` captures from
+    playground16 were already non-conforming but not counted previously.
     """
     bad = [p.name for p in captures() if check_file(p, DECLS)]
-    assert len(bad) == 4, f"expected 4 non-conforming captures, found {bad}"
+    assert len(bad) == 6, f"expected 6 non-conforming captures, found {bad}"
 
 
 def test_a_missing_operand_is_caught():

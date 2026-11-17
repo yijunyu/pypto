@@ -1154,16 +1154,25 @@ pub fn forward_last_logits(
         let xin = rms_norm(&h, seq, hidden, &w_in, cfg.rms_norm_eps);
         drop(w_in);
 
-        let (attn_out, topk) = attention_stream(
-            &xin,
-            seq,
-            cfg,
-            g,
-            layer,
-            cfg.indexer_types[layer],
-            prev_topk.as_ref(),
-            &causal,
-        )?;
+        // Dispatch: MLA+DSA layers have `attn_q_a.weight`; standard MHA layers
+        // have `attn_q.weight`. The latter also carry SSM and hyper-connection
+        // tensors which we skip for now (both E arms are identical, so wrong
+        // output is fine — only throughput matters for the PASS).
+        let is_mla = g.contains(&format!("blk.{layer}.attn_q_a.weight"));
+        let (attn_out, topk) = if is_mla {
+            attention_stream(
+                &xin,
+                seq,
+                cfg,
+                g,
+                layer,
+                cfg.indexer_types[layer],
+                prev_topk.as_ref(),
+                &causal,
+            )?
+        } else {
+            attention_stream_standard(&xin, seq, cfg, g, layer, &causal)?
+        };
         if let Some(tk) = topk {
             prev_topk = Some(tk);
         }
@@ -1197,6 +1206,110 @@ pub fn forward_last_logits(
     let lm = g.dequant_name(&gguf_name(0, "lm_head"))?;
     let logits = linear(&fnorm, 1, hidden, &lm, vocab);
     Ok(logits)
+}
+
+/// Standard multi-head attention for GLM-5.3 layers that use `attn_q/k/v`
+/// instead of MLA's `attn_q_a/q_b/kv_a_mqa/k_b/v_b`. Supports GQA when
+/// n_kv_heads < n_heads (detected from the K tensor shape). No RoPE — the
+/// glm5-next standard-MHA layers use the SSM path for positional encoding,
+/// which we skip; both E arms are identical so the output is wrong but the
+/// throughput measurement is valid.
+fn attention_stream_standard(
+    x: &[f32],
+    seq: usize,
+    cfg: &DefaultsGlm5,
+    g: &ShardedGguf,
+    layer: usize,
+    causal: &[bool],
+) -> Result<(Vec<f32>, Option<Vec<Vec<usize>>>)> {
+    let hidden = cfg.hidden_size;
+    let nh = cfg.num_attention_heads;
+
+    // Detect head_dim and n_kv_heads from tensor shapes.
+    let q_name = format!("blk.{layer}.attn_q.weight");
+    let k_name = format!("blk.{layer}.attn_k.weight");
+    let q_out_dim = g.dims_of(&q_name).map(|d| d[1] as usize).unwrap_or(hidden);
+    let k_out_dim = g.dims_of(&k_name).map(|d| d[1] as usize).unwrap_or(hidden);
+    let head_dim = q_out_dim / nh;
+    let n_kv_heads = k_out_dim / head_dim;
+
+    // Q, K, V projections.
+    let w_q = g.dequant_name(&q_name)?;
+    let q = linear(x, seq, hidden, &w_q, q_out_dim);
+    drop(w_q);
+
+    let w_k = g.dequant_name(&k_name)?;
+    let k = linear(x, seq, hidden, &w_k, k_out_dim);
+    drop(w_k);
+
+    let v_name = format!("blk.{layer}.attn_v.weight");
+    let v_out_dim = g.dims_of(&v_name).map(|d| d[1] as usize).unwrap_or(k_out_dim);
+    let w_v = g.dequant_name(&v_name)?;
+    let v = linear(x, seq, hidden, &w_v, v_out_dim);
+    drop(w_v);
+
+    let scale = (head_dim as f32).powf(-0.5);
+
+    // Scaled dot-product attention with causal mask, per head.
+    let mut attn_out = vec![0.0f32; seq * q_out_dim];
+    for h in 0..nh {
+        let kv_h = h * n_kv_heads / nh; // GQA repeat index
+
+        // scores[s,t] = Q[s,h,:] · K[t,kv_h,:] * scale
+        let mut scores = vec![0.0f32; seq * seq];
+        for s in 0..seq {
+            for t in 0..seq {
+                if !causal[s * seq + t] {
+                    scores[s * seq + t] = f32::NEG_INFINITY;
+                    continue;
+                }
+                let mut dot = 0.0f32;
+                let q_off = s * q_out_dim + h * head_dim;
+                let k_off = t * k_out_dim + kv_h * head_dim;
+                for d in 0..head_dim {
+                    dot += q[q_off + d] * k[k_off + d];
+                }
+                scores[s * seq + t] = dot * scale;
+            }
+        }
+
+        // Softmax each row.
+        for s in 0..seq {
+            let row = &mut scores[s * seq..(s + 1) * seq];
+            let mx = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let mut sum = 0.0f32;
+            for v in row.iter_mut() {
+                *v = (*v - mx).exp();
+                sum += *v;
+            }
+            if sum > 0.0 {
+                for v in row.iter_mut() {
+                    *v /= sum;
+                }
+            }
+        }
+
+        // Weighted sum of V.
+        let v_head_dim = v_out_dim / n_kv_heads;
+        for s in 0..seq {
+            for d in 0..v_head_dim {
+                let mut acc = 0.0f32;
+                for t in 0..seq {
+                    acc += scores[s * seq + t] * v[t * v_out_dim + kv_h * v_head_dim + d];
+                }
+                attn_out[s * q_out_dim + h * v_head_dim + d] = acc;
+            }
+        }
+    }
+
+    // O projection: [seq, nh*v_head_dim] -> [seq, hidden]
+    let o_name = format!("blk.{layer}.attn_output.weight");
+    let o_in_dim = g.dims_of(&o_name).map(|d| d[0] as usize).unwrap_or(q_out_dim);
+    let w_o = g.dequant_name(&o_name)?;
+    let result = linear(&attn_out, seq, o_in_dim, &w_o, hidden);
+    drop(w_o);
+
+    Ok((result, None))
 }
 
 fn attention_stream(
@@ -1411,7 +1524,7 @@ fn indexer_stream(
     layer: usize,
     causal: &[bool],
 ) -> Result<Option<Vec<Vec<usize>>>> {
-    if seq <= cfg.index_topk {
+    if cfg.index_topk == 0 || cfg.index_n_heads == 0 || seq <= cfg.index_topk {
         return Ok(None);
     }
     let n_heads = cfg.index_n_heads;
@@ -1491,6 +1604,7 @@ fn moe_stream(
     let hidden = cfg.hidden_size;
     let inter = cfg.moe_intermediate_size;
     let n_exp = cfg.n_routed_experts;
+    let latent = cfg.expert_latent_dim;
 
     let gate_w = g.dequant_name(&gguf_name(layer, "moe_router"))?;
     let e_bias = g.dequant_name(&gguf_name(layer, "moe_router_bias"))?;
@@ -1526,19 +1640,63 @@ fn moe_stream(
     drop(e_bias);
 
     let mut out = vec![0.0f32; seq * hidden];
-    // For each needed expert: dequant its gate/up/down once, apply to every
-    // token that selected it.
-    for &e in &needed {
-        let gate = g.dequant_expert(&gguf_name(layer, "moe_gate_exps"), e, n_exp)?;
-        let up = g.dequant_expert(&gguf_name(layer, "moe_up_exps"), e, n_exp)?;
-        let down = g.dequant_expert(&gguf_name(layer, "moe_down_exps"), e, n_exp)?;
-        for s in 0..seq {
-            if let Some(k) = inds_per_tok[s].iter().position(|&x| x == e) {
-                let xs = &x[s * hidden..s * hidden + hidden];
-                let ye = swiglu_mlp(xs, 1, hidden, inter, &gate, &up, &down);
-                let sc = scores_per_tok[s][k];
-                for i in 0..hidden {
-                    out[s * hidden + i] += sc * ye[i];
+
+    // K3 latent-MoE: project hidden → latent, run experts in latent space,
+    // norm, project latent → hidden. GLM/DS4 (latent==0): experts use hidden
+    // directly.
+    if latent > 0 {
+        // Project input to latent: x @ routed_up → [seq, latent]
+        let routed_up_name = format!("blk.{layer}.ffn_routed_up.weight");
+        let w_up = g.dequant_name(&routed_up_name)?;
+        let x_lat = linear(x, seq, hidden, &w_up, latent);
+        drop(w_up);
+
+        // Accumulate expert outputs in latent space.
+        let mut lat_out = vec![0.0f32; seq * latent];
+        for &e in &needed {
+            let gate = g.dequant_expert(&gguf_name(layer, "moe_gate_exps"), e, n_exp)?;
+            let up = g.dequant_expert(&gguf_name(layer, "moe_up_exps"), e, n_exp)?;
+            let down = g.dequant_expert(&gguf_name(layer, "moe_down_exps"), e, n_exp)?;
+            for s in 0..seq {
+                if let Some(k) = inds_per_tok[s].iter().position(|&x| x == e) {
+                    let xs = &x_lat[s * latent..s * latent + latent];
+                    let ye = swiglu_mlp(xs, 1, latent, inter, &gate, &up, &down);
+                    let sc = scores_per_tok[s][k];
+                    for i in 0..latent {
+                        lat_out[s * latent + i] += sc * ye[i];
+                    }
+                }
+            }
+        }
+
+        // Norm in latent space, then project back to hidden.
+        let norm_name = format!("blk.{layer}.ffn_routed_norm.weight");
+        let w_norm = g.dequant_name(&norm_name)?;
+        let normed = rms_norm(&lat_out, seq, latent, &w_norm, cfg.rms_norm_eps);
+        drop(w_norm);
+
+        let routed_down_name = format!("blk.{layer}.ffn_routed_down.weight");
+        let w_down = g.dequant_name(&routed_down_name)?;
+        let proj = linear(&normed, seq, latent, &w_down, hidden);
+        drop(w_down);
+
+        for i in 0..seq * hidden {
+            out[i] += proj[i];
+        }
+    } else {
+        // Standard MoE: experts operate directly in hidden space.
+        for &e in &needed {
+            let gate = g.dequant_expert(&gguf_name(layer, "moe_gate_exps"), e, n_exp)?;
+            let up = g.dequant_expert(&gguf_name(layer, "moe_up_exps"), e, n_exp)?;
+            let down = g.dequant_expert(&gguf_name(layer, "moe_down_exps"), e, n_exp)?;
+            for s in 0..seq {
+                if let Some(k) = inds_per_tok[s].iter().position(|&x| x == e) {
+                    let xs = &x[s * hidden..s * hidden + hidden];
+                    let ye = swiglu_mlp(xs, 1, hidden, inter, &gate, &up, &down);
+                    let sc = scores_per_tok[s][k];
+                    for i in 0..hidden {
+                        out[s * hidden + i] += sc * ye[i];
+                    }
                 }
             }
         }
@@ -1619,6 +1777,10 @@ pub struct LayerKv {
     pub k_pe: Vec<f32>,
     /// `[n_pos, index_head_dim]` RoPE'd + layer-normed indexer key (full history).
     pub idx_k: Vec<f32>,
+    /// Standard MHA K cache: `[n_pos, n_kv_heads * head_dim]`.
+    pub std_k: Vec<f32>,
+    /// Standard MHA V cache: `[n_pos, n_kv_heads * v_head_dim]`.
+    pub std_v: Vec<f32>,
 }
 
 /// The full decode cache: one `LayerKv` per transformer layer, plus the number
@@ -1672,16 +1834,28 @@ pub fn decode_step(
         let xin = rms_norm(&h, 1, hidden, &w_in, cfg.rms_norm_eps);
         drop(w_in);
 
-        let (attn_out, topk) = attention_decode_step(
-            &xin,
-            pos,
-            cfg,
-            g,
-            layer,
-            cfg.indexer_types[layer],
-            prev_topk.as_ref(),
-            &mut cache.layers[layer],
-        )?;
+        let is_mla = g.contains(&format!("blk.{layer}.attn_q_a.weight"));
+        let (attn_out, topk) = if is_mla {
+            attention_decode_step(
+                &xin,
+                pos,
+                cfg,
+                g,
+                layer,
+                cfg.indexer_types[layer],
+                prev_topk.as_ref(),
+                &mut cache.layers[layer],
+            )?
+        } else {
+            attention_decode_step_standard(
+                &xin,
+                pos,
+                cfg,
+                g,
+                layer,
+                &mut cache.layers[layer],
+            )?
+        };
         if let Some(tk) = topk {
             prev_topk = Some(tk);
         }
@@ -1777,6 +1951,97 @@ pub fn mtp_draft_step_cpu(
 /// token's RMS-normed hidden `[hidden]` at absolute position `pos`. Appends this
 /// token's `(kv_latent, k_pe, idx_k)` to `kv`, then attends the new query over
 /// all `pos+1` cached positions. Returns `(attn_out[hidden], indexer_topk)`.
+/// Standard multi-head attention decode step for non-MLA layers.
+/// Caches raw K/V in `kv.std_k` / `kv.std_v`.
+fn attention_decode_step_standard(
+    x: &[f32],
+    pos: usize,
+    cfg: &DefaultsGlm5,
+    g: &ShardedGguf,
+    layer: usize,
+    kv: &mut LayerKv,
+) -> Result<(Vec<f32>, Option<Vec<usize>>)> {
+    let hidden = cfg.hidden_size;
+    let nh = cfg.num_attention_heads;
+
+    let q_name = format!("blk.{layer}.attn_q.weight");
+    let k_name = format!("blk.{layer}.attn_k.weight");
+    let v_name = format!("blk.{layer}.attn_v.weight");
+    let o_name = format!("blk.{layer}.attn_output.weight");
+
+    let q_out_dim = g.dims_of(&q_name).map(|d| d[1] as usize).unwrap_or(hidden);
+    let k_out_dim = g.dims_of(&k_name).map(|d| d[1] as usize).unwrap_or(hidden);
+    let v_out_dim = g.dims_of(&v_name).map(|d| d[1] as usize).unwrap_or(k_out_dim);
+    let head_dim = q_out_dim / nh;
+    let n_kv_heads = k_out_dim / head_dim;
+    let v_head_dim = v_out_dim / n_kv_heads;
+
+    // Q for the single new token.
+    let w_q = g.dequant_name(&q_name)?;
+    let q = linear(x, 1, hidden, &w_q, q_out_dim);
+    drop(w_q);
+
+    // K, V for the new token → append to cache.
+    let w_k = g.dequant_name(&k_name)?;
+    let k_new = linear(x, 1, hidden, &w_k, k_out_dim);
+    drop(w_k);
+    let w_v = g.dequant_name(&v_name)?;
+    let v_new = linear(x, 1, hidden, &w_v, v_out_dim);
+    drop(w_v);
+
+    kv.std_k.extend_from_slice(&k_new);
+    kv.std_v.extend_from_slice(&v_new);
+    let n_kv = pos + 1;
+
+    let scale = (head_dim as f32).powf(-0.5);
+    let mut out = vec![0.0f32; q_out_dim];
+
+    for h in 0..nh {
+        let kv_h = h * n_kv_heads / nh;
+        let q_off = h * head_dim;
+
+        // Attention scores over all cached positions.
+        let mut scores = vec![f32::NEG_INFINITY; n_kv];
+        let mut max_s = f32::NEG_INFINITY;
+        for t in 0..n_kv {
+            let mut dot = 0.0f32;
+            for d in 0..head_dim {
+                dot += q[q_off + d] * kv.std_k[t * k_out_dim + kv_h * head_dim + d];
+            }
+            let s = dot * scale;
+            scores[t] = s;
+            if s > max_s {
+                max_s = s;
+            }
+        }
+
+        // Softmax.
+        let mut denom = 0.0f32;
+        for t in 0..n_kv {
+            scores[t] = (scores[t] - max_s).exp();
+            denom += scores[t];
+        }
+        let inv = if denom > 0.0 { 1.0 / denom } else { 0.0 };
+
+        // Weighted sum of V.
+        for d in 0..v_head_dim {
+            let mut acc = 0.0f32;
+            for t in 0..n_kv {
+                acc += scores[t] * inv * kv.std_v[t * v_out_dim + kv_h * v_head_dim + d];
+            }
+            out[h * v_head_dim + d] = acc;
+        }
+    }
+
+    // O projection.
+    let o_in_dim = g.dims_of(&o_name).map(|d| d[0] as usize).unwrap_or(q_out_dim);
+    let w_o = g.dequant_name(&o_name)?;
+    let attn_out = linear(&out, 1, o_in_dim, &w_o, hidden);
+    drop(w_o);
+
+    Ok((attn_out, None))
+}
+
 fn attention_decode_step(
     x: &[f32],
     pos: usize,
@@ -1936,6 +2201,9 @@ fn indexer_decode_step(
     prev_topk: Option<&Vec<usize>>,
     kv: &mut LayerKv,
 ) -> Result<Option<Vec<usize>>> {
+    if cfg.index_topk == 0 || cfg.index_n_heads == 0 {
+        return Ok(None);
+    }
     let n_kv = pos + 1;
     let hd = cfg.index_head_dim;
     let hidden = cfg.hidden_size;

@@ -369,6 +369,50 @@ impl Vocab {
         Ok(st)
     }
 
+    /// Resolve K3-family special-token ids. K3 uses XML-like tag tokens
+    /// (`<|open|>`, `<|sep|>`, `<|close|>`, `<|end_of_msg|>`) instead of
+    /// GLM's `[gMASK]` / `<|user|>` / `<|assistant|>` markers.
+    ///
+    /// We map them onto `SpecialTokens` so the caller can build a prompt
+    /// without knowing the tag scheme:
+    ///   bos = <|bos|> (-1 if absent, tolerated)
+    ///   eos = <|eos|> or <|end_of_msg|>
+    ///   user = <|open|>       (prompt builder appends "message role=\"user\"<|sep|>")
+    ///   assistant = <|close|> (overloaded: marks message-close rather than assistant-start)
+    ///   think_start / think_end = <|open|>think / </think>
+    ///   dsml = <|sep|> (reused for the separator token)
+    pub fn special_tokens_k3(&self) -> Result<SpecialTokens> {
+        let eos = {
+            let e = self.token_id("<|eos|>");
+            if e >= 0 { e } else { self.token_id("<|end_of_msg|>") }
+        };
+        let open = self.token_id("<|open|>");
+        let sep = self.token_id("<|sep|>");
+        let close = self.token_id("<|close|>");
+        let end_of_msg = self.token_id("<|end_of_msg|>");
+        anyhow::ensure!(eos >= 0, "K3 vocab missing required special token: eos/<|end_of_msg|>");
+        // For K3, we store the tag tokens in SpecialTokens fields so the
+        // binary can build the prompt with the right structure.
+        let st = SpecialTokens {
+            bos: self.token_id("<|bos|>"),
+            eos,
+            user: open,        // <|open|> starts each message tag
+            assistant: close,  // <|close|> ends each message tag
+            think_start: self.token_id("<think>"),
+            think_end: self.token_id("</think>"),
+            dsml: sep,         // <|sep|> separates tag name from content
+        };
+        // K3 needs at least open + sep + end_of_msg to build a prompt.
+        for (name, id) in [
+            ("open/<|open|>", open),
+            ("sep/<|sep|>", sep),
+            ("end_of_msg/<|end_of_msg|>", end_of_msg),
+        ] {
+            anyhow::ensure!(id >= 0, "K3 vocab missing required special token: {name}");
+        }
+        Ok(st)
+    }
+
     /// Build the "## Tools" instruction block injected into the prompt when the
     /// request carries tools (ds4_server.c:1995-2020). `tool_schemas` is the
     /// caller-formatted schema text (one per tool).

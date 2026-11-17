@@ -129,32 +129,34 @@ pub const LAYER0_KERNELS: &[KernelSpec] = &[
     KernelSpec {
         name: "hc_mv",
         symbol: "_Z9ds4_hc_mvPaPfS0_S0_",
-        partitioning: Partitioning::ByRow,
+        partitioning: Partitioning::SingleCore,
     },
+    // All q8mv matvecs are built with KERNEL_DO(1, ...) — single-core ELFs.
+    // Launching them with block_dim > 1 causes a stream sync fault (507035).
     KernelSpec {
         name: "matvec_4096_1024",
         symbol: "_Z18ds4_q8mv_4096_1024PaPfS0_S0_",
-        partitioning: Partitioning::ByRow,
+        partitioning: Partitioning::SingleCore,
     },
     KernelSpec {
         name: "matvec_1024_32768",
         symbol: "_Z19ds4_q8mv_1024_32768PaPfS0_S0_",
-        partitioning: Partitioning::ByRow,
+        partitioning: Partitioning::SingleCore,
     },
     KernelSpec {
         name: "matvec_4096_512",
         symbol: "_Z17ds4_q8mv_4096_512PaPfS0_S0_",
-        partitioning: Partitioning::ByRow,
+        partitioning: Partitioning::SingleCore,
     },
     KernelSpec {
         name: "matvec_8192_4096",
         symbol: "_Z18ds4_q8mv_8192_4096PaPfS0_S0_",
-        partitioning: Partitioning::ByRow,
+        partitioning: Partitioning::SingleCore,
     },
     KernelSpec {
         name: "attention_sink_batched",
         symbol: "_Z21ds4_attn_sink_batchedPfS_S_S_",
-        partitioning: Partitioning::ByRow,
+        partitioning: Partitioning::SingleCore,
     },
     // The two routed-expert projections, packed-MXFP4. Added for the MoE offload; the ELF
     // grew from layer0.cpp's eleven to thirteen (merge_pto.py layer0.cpp + the two mx4pk
@@ -262,6 +264,18 @@ pub fn check_rms_eps(eps: f32) -> Result<()> {
 /// served and must be refused rather than rounded to the nearest. Layer 0 needs exactly these three:
 /// 4096 for the attention and FFN norms, 1024 for the Q-A norm, 512 for the KV-A norm.
 pub fn select_rms_kernel(d: usize) -> Result<&'static KernelSpec> {
+    // DS4_RMS_WIDTHS: comma-separated widths to offload (default "4096").
+    // rms_norm_1024 and _512 hang on stream sync — skip them until the kernel
+    // is fixed, so the 4096-width path (proven in iteration 0) keeps the engine
+    // running while the smaller variants are debugged.
+    let allowed: Vec<usize> = std::env::var("DS4_RMS_WIDTHS")
+        .unwrap_or_else(|_| "4096".into())
+        .split(',')
+        .filter_map(|s| s.trim().parse().ok())
+        .collect();
+    if !allowed.contains(&d) {
+        bail!("rms_norm width {d} not in DS4_RMS_WIDTHS ({allowed:?}); falling back to CPU");
+    }
     match d {
         4096 => kernel("rms_norm_4096"),
         1024 => kernel("rms_norm_1024"),
@@ -335,6 +349,7 @@ mod ffi {
         pub fn aclrtMalloc(p: *mut *mut u8, size: usize, policy: i32) -> i32;
         pub fn aclrtFree(p: *mut u8) -> i32;
         pub fn aclrtMemcpy(dst: *mut u8, dmax: usize, src: *const u8, cnt: usize, kind: i32) -> i32;
+        pub fn aclrtMemset(dst: *mut u8, dmax: usize, value: i32, count: usize) -> i32;
         pub fn aclrtGetDeviceCount(count: *mut u32) -> i32;
         pub fn aclrtGetMemInfo(attr: i32, free: *mut usize, total: *mut usize) -> i32;
     }
@@ -728,12 +743,24 @@ impl DeviceLaunch {
                     ffi::aclrtFree(*p);
                 }
             };
+            // Pad EVERY device buffer — inputs AND output — by 64 KiB, ZERO-FILLED.
+            // The kernel reads/writes in 32 B vector chunks past the logical end.
+            // Uninitialised device memory in the slack can contain NaN/subnormals that
+            // hang the AICORE on a reduction, so the padding must be zeroed.
+            const F32_SLACK: usize = 64 * 1024;
             for inp in inputs {
                 let bytes = std::mem::size_of_val(*inp);
+                let total = bytes + F32_SLACK;
                 let mut p: *mut u8 = std::ptr::null_mut();
-                if ffi::aclrtMalloc(&mut p, bytes, ffi::MALLOC_HUGE_FIRST) != 0 {
+                if ffi::aclrtMalloc(&mut p, total, ffi::MALLOC_HUGE_FIRST) != 0 {
                     cleanup(&dev);
-                    bail!("aclrtMalloc({bytes}) failed for {}", spec.name);
+                    bail!("aclrtMalloc({total}) failed for {}", spec.name);
+                }
+                // Zero the whole buffer first so the slack is clean.
+                if ffi::aclrtMemset(p, total, 0, total) != 0 {
+                    dev.push(p);
+                    cleanup(&dev);
+                    bail!("aclrtMemset({total}) failed for {}", spec.name);
                 }
                 if ffi::aclrtMemcpy(p, bytes, inp.as_ptr() as *const u8, bytes, ffi::MEMCPY_H2D) != 0
                 {
@@ -743,15 +770,17 @@ impl DeviceLaunch {
                 }
                 dev.push(p);
             }
-            // THE OUTPUT NEEDS SLACK TOO. It is sized exactly to `out_len` floats, and the kernel writes
-            // in 32 B vector chunks; an unmapped write just past the end faults and the stream spins.
-            // Padding inputs without padding the output left the sliced launch hanging at 1024 outputs
-            // (4 KiB, the size where the over-write crosses a page).
+            // THE OUTPUT NEEDS SLACK TOO (same reason as input padding above), ZEROED.
             let out_bytes = out_len * std::mem::size_of::<f32>() + 64 * 1024;
             let mut d_out: *mut u8 = std::ptr::null_mut();
             if ffi::aclrtMalloc(&mut d_out, out_bytes, ffi::MALLOC_HUGE_FIRST) != 0 {
                 cleanup(&dev);
                 bail!("aclrtMalloc({out_bytes}) failed for {} output", spec.name);
+            }
+            if ffi::aclrtMemset(d_out, out_bytes, 0, out_bytes) != 0 {
+                dev.push(d_out);
+                cleanup(&dev);
+                bail!("aclrtMemset({out_bytes}) failed for {} output", spec.name);
             }
 
             let mut args: Vec<*mut u8> = dev.clone();
@@ -789,11 +818,14 @@ impl DeviceLaunch {
                 bail!("stream sync failed after {}", spec.name);
             }
             let mut out = vec![0f32; out_len];
+            // Copy back the logical size only — out_bytes carries 64 KiB of
+            // device-side slack that must not overrun the host Vec.
+            let host_bytes = out_len * std::mem::size_of::<f32>();
             let rc = ffi::aclrtMemcpy(
                 out.as_mut_ptr() as *mut u8,
-                out_bytes,
+                host_bytes,
                 d_out,
-                out_bytes,
+                host_bytes,
                 ffi::MEMCPY_D2H,
             );
             dev.push(d_out);
@@ -836,10 +868,12 @@ impl DeviceLaunch {
                 dev.push(p);
             }
             let out_bytes = out_len * std::mem::size_of::<f32>();
+            // Pad device output for kernels that write in 32 B chunks past the logical end.
+            let d_out_bytes = out_bytes + 64 * 1024;
             let mut d_out: *mut u8 = std::ptr::null_mut();
-            if ffi::aclrtMalloc(&mut d_out, out_bytes, ffi::MALLOC_HUGE_FIRST) != 0 {
+            if ffi::aclrtMalloc(&mut d_out, d_out_bytes, ffi::MALLOC_HUGE_FIRST) != 0 {
                 cleanup(&dev);
-                bail!("aclrtMalloc({out_bytes}) failed for {} output", spec.name);
+                bail!("aclrtMalloc({d_out_bytes}) failed for {} output", spec.name);
             }
             let mut args: Vec<*mut u8> = dev.clone();
             args.push(d_out);
@@ -1034,10 +1068,12 @@ impl DeviceLaunch {
                 }
             }
             let out_bytes = out_len * std::mem::size_of::<f32>();
+            // Pad device output for kernels that write in 32 B chunks past the logical end.
+            let d_out_bytes = out_bytes + 64 * 1024;
             let mut d_out: *mut u8 = std::ptr::null_mut();
-            if ffi::aclrtMalloc(&mut d_out, out_bytes, ffi::MALLOC_HUGE_FIRST) != 0 {
+            if ffi::aclrtMalloc(&mut d_out, d_out_bytes, ffi::MALLOC_HUGE_FIRST) != 0 {
                 cleanup(&transient);
-                bail!("aclrtMalloc({out_bytes}) failed for {} output", spec.name);
+                bail!("aclrtMalloc({d_out_bytes}) failed for {} output", spec.name);
             }
             args.push(d_out);
             // DS4_LAUNCH_DEBUG: the parameter block, printed BEFORE the launch. run_raw_cached is the
@@ -1045,7 +1081,7 @@ impl DeviceLaunch {
             // exactly what four rounds of post-hoc elimination did not have.
             if std::env::var_os("DS4_LAUNCH_DEBUG").is_some() {
                 eprintln!(
-                    "[launch] {} args={} ptbytes={} out_len={} out_bytes={out_bytes}",
+                    "[launch] {} args={} ptbytes={} out_len={} out_bytes={d_out_bytes}",
                     spec.name,
                     args.len(),
                     args.len() * std::mem::size_of::<*mut u8>(),
