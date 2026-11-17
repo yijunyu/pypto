@@ -9,16 +9,16 @@
     "L": "73/73",
     "T": "73/73"
   },
-  "kpis_note": "All 73 kernels at C=1.0. Device-verified totals: DS4 18/18, GLM 27/27, K3 28/28 = 73/73 device_check. ALL KERNELS DEVICE-VERIFIED. E2E decode commands wired for all 3 models but E axis 0/3 (not instrumented).",
+  "kpis_note": "All 73 kernels at C=1.0. Device-verified totals: DS4 18/18, GLM 27/27, K3 28/28 = 73/73 device_check. ALL KERNELS DEVICE-VERIFIED. E axis 0/3 (not instrumented).",
   "loop": {
-    "condition": "All 73 kernels device-verified. E2E bench commands wired. NPUs 5-7 free (62GB HBM each), 0-3 running VLLM. No torch-ascend baseline arm.",
-    "iteration": 196,
-    "next_action": "E axis: build torch-ascend baseline commands for the 3 models' decode benchmarks, or advance another metric."
+    "condition": "All 8 NPUs occupied by production VLLM (Qwen3.8-27B-w8a8): NPUs 0-3 on port 7013 (Nov 13, ~56GB each), NPUs 4-7 on port 7014 (Nov 17, ~116MB each, loading). DS4 rspto engine has device offload + ELFs ready but no free NPUs. GLM/K3 engine is CPU-only (no device offload). No baseline arm built for any model.",
+    "iteration": 198,
+    "next_action": "E axis blocked on NPU availability. Emitter fixes committed (CO1 buffer indexing, i8 _do GM mapping, hand-written kernel tolerance in reproducibility test). Resume when NPUs 4-7 are freed: (1) run DS4 rspto arm on 3+ free NPUs, (2) build baseline arm. GLM/K3 E axis also needs device offload implementation in engine_ascend."
   },
   "pause_class": "load",
-  "pause_need": "DS4 MXFP4 full decode needs 4+ NPUs (110GB model). NPUs 0-3 occupied by VLLM. NPUs 5-7 available for single-kernel verification.",
+  "pause_need": "All 8 NPUs occupied by two VLLM Qwen3.8 instances (ports 7013, 7014). Need at least 3 NPUs freed for DS4 rspto E2E decode (155GB model). GLM/K3 also need device offload path in engine_ascend (currently CPU-only via glm5_stream).",
   "repo": "/Users/yijun/pypto-fork",
-  "status": "running",
+  "status": "paused",
   "subgoals": [],
-  "updated": "2026-11-17T23:45:00Z"
+  "updated": "2026-11-18T01:00:00Z"
 }

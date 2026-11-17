@@ -224,8 +224,6 @@ extern "C" void bm_gemm_i8_16_5120_2304_do(uint32_t blockDim, void *stream, uint
     // i8 GEMM as TWO kernels: an AIV kernel materialises the f16 operands,
     // the verified f16 blocked cube runs, then the same AIV kernel applies the
     // per-column scale to the f16 result. No FixPipe deq tensor, no C2V.
-    // Harness mapping (arity 5, oracle 50): gm0=A_i8, gm1=B_i8, gm2=unused,
-    // gm3=scale_f32, gm4=C_f16 output (the arity-5 harness copies p4 back).
     void *a_half = nullptr;
     void *b_half = nullptr;
     if (aclrtMalloc(&a_half, (size_t)16 * 5120 * 2, ACL_MEM_MALLOC_HUGE_FIRST) != ACL_SUCCESS) return;

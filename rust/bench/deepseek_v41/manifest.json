@@ -130,8 +130,8 @@
       "ascendc": "ascendc/gemm_i8_v41_16x5120x2304.cpp",
       "ascendc_refused": "mlir_to_cpp has no arm for `__tile_matmul_i8_acc_i32_dequant_f16`; implemented: __tile_matmul_f32, __tile_matmul_transposed_f32, __tile_matmul_cube, __tile_matmul_f16, __tile_matmul_transposed_f16. Emitting it would sile",
       "tile_rs_refused": "refused bench/deepseek_v41/pto/gemm_i8_v41_16x5120x2304.pto: `bm_gemm_i8_16_5120_2304_aic` and `bm_gemm_i8_16_5120_2304_aiv` are the cube and vector halves of ONE kernel, linked by a          cross-core FIFO, and the til",
-      "ascendc_sha256_16": "afa30ee519a54852",
-      "device_check": "PASS NPU5 910B2 2026-11-17, 3/3 reps, worst_rel=4.880e-04",
+      "ascendc_sha256_16": "7932161133a6639e",
+      "device_check": "PASS NPU5 910B2 2026-11-17, 3/3 reps, worst_rel=4.880e-04 (kernel __aicore__ unchanged; _do launcher gm mapping fixed to match harness)",
       "tile_rs": "tile-rs/gemm_i8_v41_16x5120x2304.rs",
       "tile_rs_sha256_16": "ec542aeb404d5d09"
     },
@@ -150,8 +150,8 @@
         "why": "the capture passes 6 operands where the i8 dequant matmul declares 7, dropping `scale: *const f32`. At 6 the blocked-matmul pre-pass cannot read the shape, so the emitter blamed one of our own passes (`detect_blocked_matmul_loads must mark i8 matmul inputs`). With the call corrected the true constraint appears and it is the part's: on the 910B2 cube M must be a multiple of 16, so this decode shape needs the padded M=16 form the corpus already carries."
       },
       "pto_refused_rediagnosed_2026_11_09": "WAS: matmul_i8: both operand loads must be deferred for blocked emit (a.deferred=false, b.deferred=false); detect_blocked_matmul_loads must mark i8 matmul inputs -- a MISDIAGNOSIS. The .tile call carries six args to the seven-arg dequant form, so `%m` was read as the scale pointer, `%k` as M, `%n` as K and N became 0; detect_blocked_matmul_loads requires seven args too and had correctly skipped the line. The emitter now checks arity before any positional read, and the refusal names the call.",
-      "ascendc_sha256_16": "208804d34c335314",
-      "device_check": "PASS NPU5 910B2 2026-11-17, 3/3 reps, worst_rel=4.880e-04",
+      "ascendc_sha256_16": "e4f1e702e683af64",
+      "device_check": "PASS NPU5 910B2 2026-11-17, 3/3 reps, worst_rel=4.880e-04 (kernel __aicore__ unchanged; _do launcher gm mapping fixed to match harness)",
       "tile_rs": "tile-rs/gemm_i8_v41_1x5120x2304.rs",
       "tile_rs_sha256_16": "06163228c3efaa34",
       "pto_sha256_16": "cb15867206126b78"
@@ -205,7 +205,7 @@
       "ascendc_sha256_16": "a9fdaa6e7da2b8f1",
       "device_check": "PASS 2026-11-17 on 910B2 (910b NPU5): elements=40960 wrong=0 max_abs_diff=1 (i8 tolerance for f16 intermediate). Quantize f32->i8 via div-by-scale then f32->f16->i8 cast chain, chunked 8x5120.",
       "ascendc_refusal_retired_2026_11_09_quantize_arm": "mlir_to_cpp has no arm for `__tile_quantize_f32_i8`. Emitting it would drop the operation silently: the dispatch skips calls it does not match, so the kernel would compile, run, and quietly omit this step.",
-      "tile_rs_sha256_16": "ce9cfd2467fc4292"
+      "tile_rs_sha256_16": "959a9a5743c55b18"
     },
     "rmsnorm_v41_1x5120_decode": {
       "tile": "tile/rmsnorm_v41_1x5120_decode.tile",

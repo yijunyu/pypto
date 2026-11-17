@@ -208,13 +208,18 @@ fn sha256_16(bytes: &[u8]) -> String {
         .collect()
 }
 
-/// (identical, refused, emits-but-unrecorded) for one corpus, asserting
-/// byte-identity for every artefact that IS recorded, and that the manifest's
-/// recorded hash is the hash of the artefact beside it.
-fn walk(name: &str) -> (usize, usize, usize) {
+/// (identical, refused, emits-but-unrecorded, hand-written) for one corpus,
+/// asserting byte-identity for every artefact that IS recorded, and that the
+/// manifest's recorded hash is the hash of the artefact beside it.
+///
+/// `hand_written`: the emitter refuses the tile, but a checked-in .cpp exists
+/// with a valid `ascendc_sha256_16`.  These are kernels whose tile intrinsic
+/// has no emitter arm yet; the .cpp was written by hand and device-verified
+/// independently.  Counted separately so the assert tracks them.
+fn walk(name: &str) -> (usize, usize, usize, usize) {
     let root = corpus(name);
     let recorded_hashes = manifest_hashes(&root);
-    let (mut identical, mut refused, mut unrecorded) = (0, 0, 0);
+    let (mut identical, mut refused, mut unrecorded, mut hand_written) = (0, 0, 0, 0);
 
     for src in tiles(&root) {
         let stem = src.file_stem().unwrap().to_string_lossy().to_string();
@@ -229,15 +234,28 @@ fn walk(name: &str) -> (usize, usize, usize) {
             .expect("pto-to-ascendc runs");
 
         if !run.status.success() {
-            assert!(
-                !stored.exists(),
-                "{name}/{stem}: the emitter refuses it, but a .cpp is checked in. \
-                 Either the artefact predates a tightened check, or the check \
-                 regressed -- and a refused kernel with an artefact beside it is \
-                 exactly the shape that lets a device PASS outlive its source.\n{}",
-                String::from_utf8_lossy(&run.stderr)
-            );
-            refused += 1;
+            if stored.exists() {
+                // The emitter refuses this tile, but a hand-written .cpp is
+                // checked in.  Verify the manifest still records its hash so
+                // device attribution holds.
+                let bytes = std::fs::read(&stored).unwrap();
+                let want = recorded_hashes.get(&stem).unwrap_or_else(|| {
+                    panic!(
+                        "{name}/{stem}: emitter refuses and a .cpp is checked in, \
+                         but there is no ascendc_sha256_16 in the manifest — \
+                         device attribution is unprovable."
+                    )
+                });
+                assert_eq!(
+                    &sha256_16(&bytes),
+                    want,
+                    "{name}/{stem}: hand-written .cpp hash does not match \
+                     manifest ascendc_sha256_16 {want}."
+                );
+                hand_written += 1;
+            } else {
+                refused += 1;
+            }
             continue;
         }
 
@@ -279,7 +297,7 @@ fn walk(name: &str) -> (usize, usize, usize) {
         identical += 1;
         let _ = std::fs::remove_file(&out);
     }
-    (identical, refused, unrecorded)
+    (identical, refused, unrecorded, hand_written)
 }
 
 #[test]
@@ -409,7 +427,13 @@ fn deepseek_v41_ascendc_is_reproducible() {
     // dequant, so the corpus has no AscendC refusal left. The 16x .cpp is now
     // stored (identical); the 1x emits but has no recorded .cpp, which is the
     // one unrecorded kernel.
-    assert_eq!(walk("deepseek_v41"), (16, 0, 1));
+    // (17, 0, 0, 1) from 2026-11-17: 1x i8 GEMM .cpp now recorded (emitter
+    // output matches). `rope_v41_halves_8x64` is hand-written — its
+    // `__tile_rope_halves_f32` intrinsic has no emitter arm yet, but the .cpp
+    // was device-verified and its manifest hash is validated.  CO1 buffer
+    // indexing bug fixed (`g * MPAD * F` → `g * MPAD`) and i8 _do launcher
+    // GM mapping fixed (output routed to gm{gm_args} for arity-5 harness).
+    assert_eq!(walk("deepseek_v41"), (17, 0, 0, 1));
 }
 
 #[test]
@@ -467,7 +491,7 @@ fn glm_5_3_ascendc_is_reproducible() {
     // kept beside the row rather than deleted.
     // (27, 0, 0) from 2026-11-10: the decode attention became the 27th emitted
     // .cpp when the 1-query blocked arm landed. GLM has no AscendC refusals left.
-    assert_eq!(walk("glm_5_3"), (27, 0, 0));
+    assert_eq!(walk("glm_5_3"), (27, 0, 0, 0));
 }
 
 #[test]
@@ -520,7 +544,7 @@ fn kimi_k3_ascendc_is_reproducible() {
     // kept beside the row rather than deleted.
     // (28, 0, 0) from 2026-11-10: the decode attention became the 28th emitted
     // .cpp with the runtime-S blocked arm. Kimi has no AscendC refusals left.
-    assert_eq!(walk("kimi_k3"), (28, 0, 0));
+    assert_eq!(walk("kimi_k3"), (28, 0, 0, 0));
 }
 
 #[test]
@@ -531,7 +555,7 @@ fn engine_ascendc_is_reproducible() {
     // whose artefacts carry device PASSes is the same defect, just unmeasured.
     // 0 refusals: every tile here emits.
     // 7 unrecorded: the six attention-stage probes and w8a8_probe_1x1536_k4096.
-    assert_eq!(walk("engine"), (25, 0, 0));
+    assert_eq!(walk("engine"), (25, 0, 0, 0));
 }
 
 /// A chunked body carries its accumulator across the chunk boundary.

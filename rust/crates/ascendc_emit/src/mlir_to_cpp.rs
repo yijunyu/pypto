@@ -629,8 +629,8 @@ pub fn generate_blocked_cube_kernel(func: &MlirFunc, bc: &BlockedCube) -> Result
     // `nw / F` (4x at Nb=64) and no new layout assumption is introduced.
     //
     // L0C now holds `MPAD x nw` rather than `MPAD x F`: 16 x 64 x 4 = 4096 B
-    // against the 131072 B cap. Group `g` lives at `g * MPAD * F`, which is the
-    // row-major-within-group layout the store already assumes.
+    // against the 131072 B cap. Group `g` lives at `g * MPAD`, which is the
+    // column-major stride in L0C (each group contributes gw columns of MPAD rows).
     writeln!(c, "          AscendC::LocalTensor<{acc_ty}> c1 = qCO1.AllocTensor<{acc_ty}>();").unwrap();
     writeln!(c, "          for (int k0 = 0; k0 < K; k0 += KB) {{").unwrap();
     writeln!(c, "            const int kw = (K - k0 < KB) ? (K - k0) : KB;").unwrap();
@@ -673,7 +673,7 @@ pub fn generate_blocked_cube_kernel(func: &MlirFunc, bc: &BlockedCube) -> Result
     writeln!(c, "              mp.isBias = (k0 != 0);").unwrap();
     writeln!(c, "              mp.cmatrixSource = false;").unwrap();
     writeln!(c, "              mp.cmatrixInitVal = (k0 == 0);").unwrap();
-    writeln!(c, "              AscendC::Mmad(c1[g * MPAD * F], a2r, b2r, mp);").unwrap();
+    writeln!(c, "              AscendC::Mmad(c1[g * MPAD], a2r, b2r, mp);").unwrap();
     writeln!(c, "              AscendC::PipeBarrier<PIPE_ALL>();").unwrap();
     writeln!(c, "              qB2.FreeTensor(b2r);").unwrap();
     writeln!(c, "            }}").unwrap();
@@ -707,11 +707,11 @@ pub fn generate_blocked_cube_kernel(func: &MlirFunc, bc: &BlockedCube) -> Result
         writeln!(c, "            AscendC::GlobalTensor<float> __sc;").unwrap();
         writeln!(c, "            __sc.SetGlobalBuffer((__gm__ float*)(uintptr_t)scratch_raw, (int64_t)M * N);").unwrap();
         writeln!(c, "            AscendC::Fixpipe<float, {acc_ty}, AscendC::CFG_ROW_MAJOR>(").unwrap();
-        writeln!(c, "                __sc[(int64_t)n0 + g], c1r[g * MPAD * F], fp);").unwrap();
+        writeln!(c, "                __sc[(int64_t)n0 + g], c1r[g * MPAD], fp);").unwrap();
     } else {
         writeln!(c, "            fp.quantPre = QuantMode_t::F322F16;").unwrap();
         writeln!(c, "            AscendC::Fixpipe<half, {acc_ty}, AscendC::CFG_ROW_MAJOR>(").unwrap();
-        writeln!(c, "                cGM[(int64_t)n0 + g], c1r[g * MPAD * F], fp);").unwrap();
+        writeln!(c, "                cGM[(int64_t)n0 + g], c1r[g * MPAD], fp);").unwrap();
     }
     writeln!(c, "          }}").unwrap();
     writeln!(c, "          qCO1.FreeTensor(c1r);").unwrap();
@@ -1467,9 +1467,13 @@ fn reject_unknown_intrinsics(module: &MlirModule, ub_size: usize) -> Result<(), 
 ///      write f16 back, which is the reference's own dequant order.
 ///
 /// The two half buffers are intermediates, so they are allocated here and freed
-/// after the stream drains. The fifth pointer is part of the stated
-/// direct-invoke ABI (arity 5) and is reserved; keeping the allocation here
-/// means the launcher is self-contained and cannot leak.
+/// after the stream drains.
+///
+/// GM ARG MAPPING: the _do's arguments are the cube kernel's GM args followed
+/// by one extra. The arity-5 direct-invoke harness copies the LAST GM arg
+/// (p4 / gm{gm_args}) back to host, so the cube's C output and the dequant's
+/// mode-1 output are routed to that last arg, NOT to the cube's own gm2.
+/// The cube's gm2 slot is voided.
 ///
 /// EVERY LAUNCH IS DRAINED. A stream-only dependency between an AIV kernel and
 /// the AIC cube was NOT sufficient on the 910B2: the cube read B_half while the
@@ -1513,19 +1517,21 @@ fn emit_i8_gemm_do(cpp: &mut String, func: &MlirFunc, bc: &BlockedCube) {
     if m < cube_caps::FRACTAL {
         writeln!(cpp, "    {f}_dequant<<<48, nullptr, stream>>>(gm0, gm1, gm3, (uint8_t *)a_half, (uint8_t *)b_half, 48, 0);", f = func.name).unwrap();
         writeln!(cpp, "    aclrtSynchronizeStream(stream);").unwrap();
-        writeln!(cpp, "    {f}_mv<<<48, nullptr, stream>>>((uint8_t *)a_half, (uint8_t *)b_half, gm3, gm2);", f = func.name).unwrap();
+        writeln!(cpp, "    {f}_mv<<<48, nullptr, stream>>>((uint8_t *)a_half, (uint8_t *)b_half, gm3, gm{g});", f = func.name, g = gm_args).unwrap();
         writeln!(cpp, "    aclrtSynchronizeStream(stream);").unwrap();
     } else {
         writeln!(cpp, "    {f}_dequant<<<48, nullptr, stream>>>(gm0, gm1, gm3, (uint8_t *)a_half, (uint8_t *)b_half, 48, 0);", f = func.name).unwrap();
         writeln!(cpp, "    aclrtSynchronizeStream(stream);").unwrap();
-        writeln!(cpp, "    {f}<<<blockDim, nullptr, stream>>>((uint8_t *)a_half, (uint8_t *)b_half, gm2);", f = func.name).unwrap();
+        writeln!(cpp, "    {f}<<<blockDim, nullptr, stream>>>((uint8_t *)a_half, (uint8_t *)b_half, gm{g});", f = func.name, g = gm_args).unwrap();
         writeln!(cpp, "    aclrtSynchronizeStream(stream);").unwrap();
-        writeln!(cpp, "    {f}_dequant<<<48, nullptr, stream>>>(gm0, gm1, gm3, gm2, gm2, 48, 1);", f = func.name).unwrap();
+        writeln!(cpp, "    {f}_dequant<<<48, nullptr, stream>>>(gm0, gm1, gm3, gm{g}, gm{g}, 48, 1);", f = func.name, g = gm_args).unwrap();
         writeln!(cpp, "    aclrtSynchronizeStream(stream);").unwrap();
     }
     writeln!(cpp, "    aclrtFree(a_half);").unwrap();
     writeln!(cpp, "    aclrtFree(b_half);").unwrap();
-    writeln!(cpp, "    (void)gm{gm_args};", gm_args = gm_args).unwrap();
+    // The cube's C output slot (gm2, tile arg2) is unused — the output was
+    // routed to gm{gm_args} so the arity-5 harness copies the right buffer back.
+    writeln!(cpp, "    (void)gm2;").unwrap();
     writeln!(cpp, "}}").unwrap();
 }
 
