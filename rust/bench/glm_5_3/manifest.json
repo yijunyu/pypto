@@ -62,7 +62,7 @@
     "ascendc_refused": 1,
     "tile_rs_refused": 7,
     "reshaped": 0,
-    "device_verified": 26,
+    "device_verified": 27,
     "device_verified_what_it_counts": "COUNTS rows in THIS corpus carrying a device_check with no outstanding attribution caveat, of any date. It is NOT the migration campaign's device-verified count, and as of 2026-11-08 the two differ by exactly 13 across the four corpora -- 46 rows here against 33 banked -- with every one of the 13 accounted for: 10 are in the `engine` corpus, which is outside the campaign's K=72 scope (deepseek_v41, glm_5_3, kimi_k3) and so is never banked by it; the other 3 are kimi_k3's SiTU gate/up rows, which reproduce their recorded max_rel 4.892e-06 exactly and are held back only because that figure meets the 1e-5 this row declares and not the 1e-6 the campaign's tolerance table assigns to f32_elementwise. See each of those rows' device_check_tolerance_conflict_2026_11_08. A row here claims `this kernel was observed correct on device`; a campaign `verified` record additionally claims `these exact bytes were, at the campaign's own tolerance`. The 2026-11-08 sweep is what made the second claim checkable: 13 artefacts across the tree did not derive from their own .tile, and until model_corpora_ascendc_matches_its_emitter.rs landed, only bench/playground16 was gated."
   },
   "kernels": {
@@ -137,6 +137,7 @@
       "ascendc": "ascendc/embedding_glm53_154880x4096.cpp",
       "ascendc_sha256_16": "f907f6e44e5509e7",
       "ascendc_refused_retracted_2026_11_08": "RETRACTED 2026-11-08: the bound was real and the LOWERING was wrong. `__tile_embedding_f32` declares its weight table as a tile, so no arm can satisfy it at vocabulary scale -- but the operation does not need that intrinsic. At decode shape it is one row copy from GM: read the index, multiply by the row width, `__tile_load_at_f32` at that element offset. The generator now emits that form and this emitter takes it, with the offset reaching the generated `DataCopy(buf1, gm0Tensor[__v3], ...)` so the table is never resident. Kept rather than deleted so the refusal that licensed `ascendc: null` also records its retirement. Was: UB overflow: `__tile_embedding_f32` gathers rows from a tile that holds `dim` element(s) while the vocabulary needs `vocab * dim`. The table cannot be resident, so its rows must be copied from global memory one at a time, and `mlir_to_cpp` has no GM-driven embedding path.",
+      "device_check": "PASS 2026-11-17 on 910B2 (910b NPU6): elements=4096 wrong=0 max_abs=0.000e+00 max_rel=0.000e+00. Pure data copy (table lookup at index*D), exact match. ELF compiled from ascendc source with CANN 8.5.2 ccec.",
       "tile_rs": "tile-rs/embedding_glm53_154880x4096.rs",
       "tile_rs_sha256_16": "b4e4959c87ceedc3"
     },

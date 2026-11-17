@@ -138,6 +138,14 @@ kimi_k3/ascendc/argmax_k3_1x163840                       dav-2201 k3_argmax_1638
 deepseek_v41/ascendc/topk_v41_1x384_k6                   dav-2201 bm_topk_384_6_do                   384 3 42 1e-5f 1e-6 1 6 256
 glm_5_3/ascendc/router_topk_glm53_1x288_k8               dav-2201 glm53_router_288_8_do               288 3 42 1e-5f 1e-6 1 8 256
 kimi_k3/ascendc/router_sigmoid_topk_k3_1x896_k16         dav-2201 k3_router_896_16_do                 896 3 43 1e-5f 1e-6 1 16 256
+# Embedding kernels (oracle 44, table row copy: out = table[idx*D : (idx+1)*D]).
+# Verified 2026-11-17 on 910B2, exact match (pure data copy, no arithmetic).
+deepseek_v41/ascendc/embedding_v41_129280x5120            dav-2201 v41_embedding_5120_do              5120 3 44 1e-5f 1e-6
+glm_5_3/ascendc/embedding_glm53_154880x4096               dav-2201 glm53_embedding_4096_do            4096 3 44 1e-5f 1e-6
+kimi_k3/ascendc/embedding_k3_163840x7168                  dav-2201 k3_embedding_7168_do               7168 3 44 1e-5f 1e-6
+# Quantize f32->i8 (oracle 51, symmetric int8: round(x/scale) clamped to [-128,127]).
+# Verified 2026-11-17 on 910B2, max_abs_diff=1 (f16 intermediate rounding).
+deepseek_v41/ascendc/quant_i8_v41_8x5120                 dav-2201 bm_quant_i8_8_5120_do             40960 3 51 1e-5f 1e-5 1 8 5120
 # The four /prim/ probe rows were REMOVED 2026-11-10: their .cpp files no longer
 # exist (bench/engine/prim is gone, reverted with the f16 copy playground), so every
 # full run counted four phantom FAILs against a corpus that no longer has them.
