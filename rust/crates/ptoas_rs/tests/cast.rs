@@ -44,6 +44,8 @@ fn a_supported_pair_lowers_to_the_matching_cast() {
         ("f16", "f32", "tile_cast_f16_f32::<16, 32>"),
         ("f32", "f16", "tile_cast_f32_f16::<16, 32>"),
         ("i8", "f32", "tile_cast_i8_f32::<16, 32>"),
+        ("f16", "i16", "tile_cast_f16_i16::<16, 32>"),
+        ("i16", "f16", "tile_cast_i16_f16::<16, 32>"),
     ] {
         let rust = convert_pto_to_rust(&kernel(s, d, ""))
             .unwrap_or_else(|e| panic!("{s} -> {d} must lower: {e}"));
@@ -52,13 +54,25 @@ fn a_supported_pair_lowers_to_the_matching_cast() {
 }
 
 #[test]
-fn an_unsupported_pair_is_refused_and_the_message_names_both_dtypes() {
-    // i8 -> f16 is 22 occurrences in the repo corpus and has no tile_std
-    // intrinsic at all; the nearest one is i8 -> f32, a DIFFERENT conversion.
-    let err = convert_pto_to_rust(&kernel("i8", "f16", ""))
-        .expect_err("i8 -> f16 has no tile_std cast and must be refused");
+fn i8_to_f16_lowers_via_two_step_chain() {
+    // i8 -> f16 has no direct tile_std wrapper, but the emitter chains
+    // i8 -> f32 -> f16 (every i8 is exact in f32, so the composition is
+    // the same value with the same final rounding). Granted 2026-11-13.
+    let rust = convert_pto_to_rust(&kernel("i8", "f16", ""))
+        .unwrap_or_else(|e| panic!("i8 -> f16 must lower via chain: {e}"));
     assert!(
-        err.contains("i8") && err.contains("f16"),
+        rust.contains("tile_cast_i8_f32") && rust.contains("tile_cast_f32_f16"),
+        "i8 -> f16 must emit both steps of the chain, got:\n{rust}"
+    );
+}
+
+#[test]
+fn an_unsupported_pair_is_refused_and_the_message_names_both_dtypes() {
+    // f32 -> i32 has no tile_std cast and no chain path.
+    let err = convert_pto_to_rust(&kernel("f32", "i32", ""))
+        .expect_err("f32 -> i32 has no tile_std cast and must be refused");
+    assert!(
+        err.contains("f32") && err.contains("i32"),
         "the refusal must name both dtypes, got: {err}"
     );
     assert!(
