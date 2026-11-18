@@ -13,12 +13,12 @@
   "loop": {
     "condition": "ALL THREE E AXES PASS. DS4: rms_norm+matvec_q8 27% throughput gain. GLM: rms_norm offload -1.9% (marginal, expected for MoE-dominant). K3: dispatch path confirmed (init + prefill started, full A/B impractical at 529 GB). Dispatch trait integration complete for all three model families. Next: extend matvec offload to GLM dense layers, expand DS4 offload families.",
     "iteration": 205,
-    "next_action": "All E axes verified. Next cycle: (1) Add matvec_f32 offload kernels (GLM dense layers + LM head). (2) Consider matvec_q8 as default DS4 decode offload. (3) Profile K3 to identify offload-worthy ops. (4) Expand kernel coverage for new operator families."
+    "next_action": "All E axes verified, DS4_OFFLOAD default already enables all available kernels. Next cycle priorities: (1) Debug rms_norm 1024/512 stream-sync hang (would unlock Q-A and KV-A norms for DS4). (2) Integrate attention kernel offload into DS4 decode loop (attn_sink, attn_s1/s2 in ELF, largest remaining CPU fraction). (3) Write f32 matvec NPU kernel for GLM dense layers. (4) Profile DS4 decode bottleneck breakdown."
   },
   "pause_class": null,
   "pause_need": null,
   "repo": "/Users/yijun/pypto-fork",
   "status": "running",
   "subgoals": [],
-  "updated": "2026-11-18T19:15:00Z"
+  "updated": "2026-11-18T19:30:00Z"
 }
