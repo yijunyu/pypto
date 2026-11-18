@@ -281,6 +281,16 @@ pub fn select_rms_kernel(d: usize) -> Result<&'static KernelSpec> {
     // The 1024/512 hang was caused by uninitialised device-memory slack containing
     // NaN/subnormals that stalled the AICORE reduction.  Fixed by zero-filling the
     // 64 KiB slack padding in run_f32 (see the ZERO-FILLED comment there).
+    let name = match d {
+        4096 => "rms_norm_4096",
+        1024 => "rms_norm_1024",
+        512 => "rms_norm_512",
+        other => bail!(
+            "no rms_norm kernel emitted for width {other}; have 4096, 1024, 512. These are \
+             shape-specialised kernels, so the width cannot be rounded — emit one for {other} or \
+             run this call on the CPU path."
+        ),
+    };
     let allowed: Vec<usize> = std::env::var("DS4_RMS_WIDTHS")
         .unwrap_or_else(|_| "4096,1024,512".into())
         .split(',')
@@ -289,16 +299,7 @@ pub fn select_rms_kernel(d: usize) -> Result<&'static KernelSpec> {
     if !allowed.contains(&d) {
         bail!("rms_norm width {d} not in DS4_RMS_WIDTHS ({allowed:?}); falling back to CPU");
     }
-    match d {
-        4096 => kernel("rms_norm_4096"),
-        1024 => kernel("rms_norm_1024"),
-        512 => kernel("rms_norm_512"),
-        other => bail!(
-            "no rms_norm kernel emitted for width {other}; have 4096, 1024, 512. These are \
-             shape-specialised kernels, so the width cannot be rounded — emit one for {other} or \
-             run this call on the CPU path."
-        ),
-    }
+    kernel(name)
 }
 
 /// ELF magic for a `dav-c220-vec` device binary.

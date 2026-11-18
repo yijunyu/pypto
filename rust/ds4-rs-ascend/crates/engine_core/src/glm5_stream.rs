@@ -1880,6 +1880,12 @@ pub fn decode_step(
     let hidden = cfg.hidden_size;
     let vocab = cfg.vocab_size;
     let pos = cache.n_pos; // 0-indexed absolute position of this token
+    let prof = glm_prof_on();
+    let mut t_rms_ns: u128 = 0;
+    let mut t_attn_ns: u128 = 0;
+    let mut t_mlp_ns: u128 = 0;
+    let mut t_dequant_ns: u128 = 0;
+    let step_t0 = std::time::Instant::now();
 
     // embed this single token.
     let embed = g.dequant_name(&gguf_name(0, "embed"))?;
@@ -1890,10 +1896,15 @@ pub fn decode_step(
     let n_transformer = cache.layers.len();
     let mut prev_topk: Option<Vec<usize>> = None;
     for layer in 0..n_transformer {
+        let t0 = std::time::Instant::now();
         let w_in = g.dequant_name(&gguf_name(layer, "input_layernorm"))?;
+        if prof { t_dequant_ns += t0.elapsed().as_nanos(); }
+        let t0 = std::time::Instant::now();
         let xin = dispatch_rms_norm(&h, &w_in, cfg.rms_norm_eps, dispatch);
+        if prof { t_rms_ns += t0.elapsed().as_nanos(); }
         drop(w_in);
 
+        let t0 = std::time::Instant::now();
         let is_mla = g.contains(&format!("blk.{layer}.attn_q_a.weight"));
         let (attn_out, topk) = if is_mla {
             attention_decode_step(
@@ -1916,6 +1927,7 @@ pub fn decode_step(
                 &mut cache.layers[layer],
             )?
         };
+        if prof { t_attn_ns += t0.elapsed().as_nanos(); }
         if let Some(tk) = topk {
             prev_topk = Some(tk);
         }
@@ -1923,10 +1935,15 @@ pub fn decode_step(
             h[i] += attn_out[i];
         }
 
+        let t0 = std::time::Instant::now();
         let w_pln = g.dequant_name(&gguf_name(layer, "post_attention_layernorm"))?;
+        if prof { t_dequant_ns += t0.elapsed().as_nanos(); }
+        let t0 = std::time::Instant::now();
         let pln = dispatch_rms_norm(&h, &w_pln, cfg.rms_norm_eps, dispatch);
+        if prof { t_rms_ns += t0.elapsed().as_nanos(); }
         drop(w_pln);
 
+        let t0 = std::time::Instant::now();
         let mlp_out = if layer < cfg.first_k_dense_replace {
             let gate = g.dequant_name(&gguf_name(layer, "ffn_gate"))?;
             let up = g.dequant_name(&gguf_name(layer, "ffn_up"))?;
@@ -1935,6 +1952,7 @@ pub fn decode_step(
         } else {
             moe_stream(&pln, 1, cfg, g, layer)?
         };
+        if prof { t_mlp_ns += t0.elapsed().as_nanos(); }
         for i in 0..hidden {
             h[i] += mlp_out[i];
         }
@@ -1946,6 +1964,18 @@ pub fn decode_step(
     drop(w_fn);
     let lm = g.dequant_name(&gguf_name(0, "lm_head"))?;
     let logits = dispatch_matvec(&lm, &fnorm, vocab, dispatch);
+
+    if prof {
+        let total_ms = step_t0.elapsed().as_millis();
+        let rms_ms = t_rms_ns / 1_000_000;
+        let attn_ms = t_attn_ns / 1_000_000;
+        let mlp_ms = t_mlp_ns / 1_000_000;
+        let deq_ms = t_dequant_ns / 1_000_000;
+        let other_ms = total_ms.saturating_sub(rms_ms + attn_ms + mlp_ms + deq_ms);
+        eprintln!(
+            "[decode-prof] pos={pos} total={total_ms}ms  rms={rms_ms}ms attn={attn_ms}ms mlp={mlp_ms}ms deq={deq_ms}ms other={other_ms}ms"
+        );
+    }
     Ok(logits)
 }
 
