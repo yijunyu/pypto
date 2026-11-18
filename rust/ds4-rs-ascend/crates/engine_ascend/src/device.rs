@@ -201,28 +201,36 @@ pub const LAYER0_KERNELS: &[KernelSpec] = &[
 /// kernel to do it with, and adding one to the slot table would grow the denominator by a caller's
 /// convenience. This table is the alternative, and it is short and curated on purpose.
 pub const DECOMPOSITION_KERNELS: &[KernelSpec] = &[
+    // The projection kernels are `extern "C"` in the merged ELF — plain symbols, no
+    // `_mix_aiv` suffix. ByRow kernels use GetBlockIdx and launch at up to USABLE_AIV cores.
     KernelSpec {
         name: "w8a8_slice_1x1024_k4096",
-        symbol: "proj_w8a8_engine_1x1024_k4096_mix_aiv",
+        symbol: "proj_w8a8_engine_1x1024_k4096",
         partitioning: Partitioning::ByRow,
     },
-    // The vocabulary band: a certified 4096-output w8a8 matvec at k=4096, used by a caller that
-    // decomposes a 154,880-output head over the OUTPUT dimension (see w8a8_lm_head_banded).
-    // The same band width at k=2048, for bisecting the banded launch's k sensitivity.
     KernelSpec {
         name: "w8a8_band_k2048",
         symbol: "w8a8_experts_1x4096_k2048",
-        // Same kernel as w8a8_experts_2048_4096 — no GetBlockIdx, single-core.
         partitioning: Partitioning::SingleCore,
     },
     KernelSpec {
-        name: "w8a8_lm_head_band",
-        symbol: "glm53_proj_output_mix_aiv",
+        name: "w8a8_slice_1x4096_k8192",
+        symbol: "proj_w8a8_engine_1x4096_k8192",
+        partitioning: Partitioning::ByRow,
+    },
+    KernelSpec {
+        name: "w8a8_slice_1x32768_k1024",
+        symbol: "proj_w8a8_engine_1x32768_k1024",
+        partitioning: Partitioning::ByRow,
+    },
+    KernelSpec {
+        name: "w8a8_slice_1x24_k16384",
+        symbol: "proj_w8a8_engine_1x24_k16384",
         partitioning: Partitioning::ByRow,
     },
     KernelSpec {
         name: "w8a8_slice_1x512_k4096",
-        symbol: "proj_w8a8_engine_1x512_k4096_mix_aiv",
+        symbol: "proj_w8a8_engine_1x512_k4096",
         partitioning: Partitioning::ByRow,
     },
 ];

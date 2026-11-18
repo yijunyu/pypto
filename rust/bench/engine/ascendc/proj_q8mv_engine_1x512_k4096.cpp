@@ -54,19 +54,19 @@ public:
         __v2 = 512;
         __v3 = 0;
         { // tile_matvec_q8mv: out[r] = sum_k w8[r,k] * x[k] * s[r,k]
+          // Synchronization: PipeBarrier<PIPE_ALL> between iterations instead of
+          // SetFlag/WaitFlag event pairs. The event-flag approach deadlocks on
+          // dav-c220-vec (910B2) when V_MTE2 and V_S flags are used in a loop.
           int __n = (__v2); int __k = (__v1);
           AscendC::DataCopy(buf1, gm2Tensor, __k);
-          AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
-          AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
-          AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID1);
+          AscendC::PipeBarrier<PIPE_ALL>();
           for (int __i = 0; __i < __n; ++__i) {
-            AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID1);
+            AscendC::PipeBarrier<PIPE_ALL>();
             AscendC::DataCopy(buf0, gm0Tensor[__i * __k], __k);
             AscendC::DataCopy(buf2, gm1Tensor[__i * __k], __k);
             AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
             AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
             AscendC::Cast(buf6, buf0, AscendC::RoundMode::CAST_NONE, __k);
-            AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID1);
             AscendC::PipeBarrier<PIPE_V>();
             AscendC::Cast(buf3, buf6, AscendC::RoundMode::CAST_NONE, __k);
             AscendC::PipeBarrier<PIPE_V>();
@@ -75,8 +75,7 @@ public:
             AscendC::Mul(buf3, buf3, buf2, __k);
             AscendC::PipeBarrier<PIPE_V>();
             AscendC::ReduceSum(buf5, buf3, buf4, __k);
-            AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
-            AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+            AscendC::PipeBarrier<PIPE_ALL>();
             buf7.SetValue(__i, buf5.GetValue(0));
           }
         }
