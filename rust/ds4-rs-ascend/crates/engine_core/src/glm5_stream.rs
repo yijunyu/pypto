@@ -37,6 +37,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, Context, Result};
 
+use crate::dispatch::KernelDispatcher;
 use crate::gguf::{GgmlType, GgufFile};
 use crate::glm5_ref::{
     group_expert_select, layer_norm, linear, rms_norm, rope_apply, swiglu_mlp, DefaultsGlm5,
@@ -1823,11 +1824,58 @@ pub fn n_transformer_layers(cfg: &DefaultsGlm5, g: &ShardedGguf) -> usize {
 /// next-token logits `[vocab]`. The attention math is identical to
 /// `attention_stream`'s last-row computation, but K/V come from the cache (the
 /// new token's KV is appended first, so the new row attends to itself + history).
+/// Dispatch rms_norm through the NPU backend when available, CPU otherwise.
+fn dispatch_rms_norm(
+    x: &[f32],
+    gamma: &[f32],
+    eps: f32,
+    dispatch: Option<&dyn KernelDispatcher>,
+) -> Vec<f32> {
+    match dispatch {
+        Some(d) => d.rms_norm(x, gamma, eps),
+        None => rms_norm(x, 1, x.len(), gamma, eps),
+    }
+}
+
+/// Dispatch matvec through the NPU backend when available, CPU otherwise.
+/// Single-vector only (rows=1).
+fn dispatch_matvec(
+    w: &[f32],
+    x: &[f32],
+    d_out: usize,
+    dispatch: Option<&dyn KernelDispatcher>,
+) -> Vec<f32> {
+    match dispatch {
+        Some(d) => d.matvec_f32(w, x, d_out),
+        None => linear(x, 1, x.len(), w, d_out),
+    }
+}
+
+/// Dispatched SwiGLU MLP for single-token (rows=1) decode steps.
+fn dispatch_swiglu_mlp(
+    x: &[f32],
+    hidden: usize,
+    inter: usize,
+    gate_w: &[f32],
+    up_w: &[f32],
+    down_w: &[f32],
+    dispatch: Option<&dyn KernelDispatcher>,
+) -> Vec<f32> {
+    let g = dispatch_matvec(gate_w, x, inter, dispatch);
+    let u = dispatch_matvec(up_w, x, inter, dispatch);
+    let mut act = vec![0.0f32; inter];
+    for i in 0..inter {
+        act[i] = crate::glm5_ref::silu(g[i]) * u[i];
+    }
+    dispatch_matvec(down_w, &act, hidden, dispatch)
+}
+
 pub fn decode_step(
     tok: usize,
     cfg: &DefaultsGlm5,
     g: &ShardedGguf,
     cache: &mut Glm5KvCache,
+    dispatch: Option<&dyn KernelDispatcher>,
 ) -> Result<Vec<f32>> {
     let hidden = cfg.hidden_size;
     let vocab = cfg.vocab_size;
@@ -1843,7 +1891,7 @@ pub fn decode_step(
     let mut prev_topk: Option<Vec<usize>> = None;
     for layer in 0..n_transformer {
         let w_in = g.dequant_name(&gguf_name(layer, "input_layernorm"))?;
-        let xin = rms_norm(&h, 1, hidden, &w_in, cfg.rms_norm_eps);
+        let xin = dispatch_rms_norm(&h, &w_in, cfg.rms_norm_eps, dispatch);
         drop(w_in);
 
         let is_mla = g.contains(&format!("blk.{layer}.attn_q_a.weight"));
@@ -1876,14 +1924,14 @@ pub fn decode_step(
         }
 
         let w_pln = g.dequant_name(&gguf_name(layer, "post_attention_layernorm"))?;
-        let pln = rms_norm(&h, 1, hidden, &w_pln, cfg.rms_norm_eps);
+        let pln = dispatch_rms_norm(&h, &w_pln, cfg.rms_norm_eps, dispatch);
         drop(w_pln);
 
         let mlp_out = if layer < cfg.first_k_dense_replace {
             let gate = g.dequant_name(&gguf_name(layer, "ffn_gate"))?;
             let up = g.dequant_name(&gguf_name(layer, "ffn_up"))?;
             let down = g.dequant_name(&gguf_name(layer, "ffn_down"))?;
-            swiglu_mlp(&pln, 1, hidden, cfg.intermediate_size, &gate, &up, &down)
+            dispatch_swiglu_mlp(&pln, hidden, cfg.intermediate_size, &gate, &up, &down, dispatch)
         } else {
             moe_stream(&pln, 1, cfg, g, layer)?
         };
@@ -1894,10 +1942,10 @@ pub fn decode_step(
     cache.n_pos += 1;
 
     let w_fn = g.dequant_name(&gguf_name(0, "final_norm"))?;
-    let fnorm = rms_norm(&h, 1, hidden, &w_fn, cfg.rms_norm_eps);
+    let fnorm = dispatch_rms_norm(&h, &w_fn, cfg.rms_norm_eps, dispatch);
     drop(w_fn);
     let lm = g.dequant_name(&gguf_name(0, "lm_head"))?;
-    let logits = linear(&fnorm, 1, hidden, &lm, vocab);
+    let logits = dispatch_matvec(&lm, &fnorm, vocab, dispatch);
     Ok(logits)
 }
 
@@ -2301,6 +2349,20 @@ pub fn generate_greedy_kv(
     g: &ShardedGguf,
     verbose: bool,
 ) -> Result<Vec<usize>> {
+    generate_greedy_kv_dispatched(prompt, n_new, cfg, g, verbose, None)
+}
+
+/// Like `generate_greedy_kv` but accepts an optional `KernelDispatcher` to
+/// offload rms_norm and matvec to an accelerator (NPU/GPU). When `dispatch`
+/// is `None`, all ops run on CPU.
+pub fn generate_greedy_kv_dispatched(
+    prompt: &[usize],
+    n_new: usize,
+    cfg: &DefaultsGlm5,
+    g: &ShardedGguf,
+    verbose: bool,
+    dispatch: Option<&dyn KernelDispatcher>,
+) -> Result<Vec<usize>> {
     assert!(!prompt.is_empty(), "generate_greedy_kv: empty prompt");
     let n_transformer = n_transformer_layers(cfg, g);
     let mut cache = Glm5KvCache::new(n_transformer);
@@ -2312,7 +2374,7 @@ pub fn generate_greedy_kv(
         if verbose {
             eprintln!("[gen-kv] prefill {i}/{}", prompt.len());
         }
-        last_logits = decode_step(tok, cfg, g, &mut cache)?;
+        last_logits = decode_step(tok, cfg, g, &mut cache, dispatch)?;
     }
 
     let mut generated = Vec::with_capacity(n_new);
@@ -2325,7 +2387,7 @@ pub fn generate_greedy_kv(
         if verbose {
             eprintln!("[gen-kv] decode {step}/{n_new}, ctx={}", cache.n_pos);
         }
-        last_logits = decode_step(next, cfg, g, &mut cache)?;
+        last_logits = decode_step(next, cfg, g, &mut cache, dispatch)?;
     }
     Ok(generated)
 }

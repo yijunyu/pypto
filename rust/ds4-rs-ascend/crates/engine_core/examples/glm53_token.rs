@@ -39,7 +39,7 @@ fn main() -> anyhow::Result<()> {
     let mut generated = Vec::new();
     for step in 0..n_tok {
         let t = std::time::Instant::now();
-        let logits = decode_step(tok, &cfg, &g, &mut cache)?;
+        let logits = decode_step(tok, &cfg, &g, &mut cache, None)?;
         anyhow::ensure!(logits.len() == cfg.vocab_size, "logits {} != vocab {}", logits.len(), cfg.vocab_size);
         let finite = logits.iter().filter(|x| x.is_finite()).count();
         anyhow::ensure!(finite == logits.len(), "{} of {} logits are not finite", logits.len() - finite, logits.len());

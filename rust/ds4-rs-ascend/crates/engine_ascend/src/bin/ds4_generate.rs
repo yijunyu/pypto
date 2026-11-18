@@ -132,11 +132,12 @@ fn run_ds4(path: &Path, g: &GgufFile, prompt: &str, max_new: usize, raw: bool) -
     Ok(())
 }
 
-/// GLM-5 / Kimi-K3 decode path — uses glm5_stream::generate_greedy_kv directly.
-/// CPU-only inference through engine_core's hybrid KDA+MLA pipeline.
+/// GLM-5 / Kimi-K3 decode path — uses glm5_stream infrastructure.
+/// With `DS4_DEVICE_ELF` set, rms_norm and matvec ops dispatch to the NPU.
 fn run_glm5(path: &Path, g: &GgufFile, arch: &str, prompt: &str, max_new: usize, raw: bool) -> Result<()> {
+    use engine_core::dispatch::KernelDispatcher;
     use engine_core::glm5_ref::DefaultsGlm5;
-    use engine_core::glm5_stream::{generate_greedy_kv, ShardedGguf};
+    use engine_core::glm5_stream::{generate_greedy_kv_dispatched, ShardedGguf};
 
     let vocab = Vocab::from_gguf(g)?;
     let is_k3 = arch == "kimi-k3";
@@ -198,12 +199,38 @@ fn run_glm5(path: &Path, g: &GgufFile, arch: &str, prompt: &str, max_new: usize,
         }
     }
 
+    // Set up NPU offload if DS4_DEVICE_ELF is available.
+    let dispatch: Option<Box<dyn KernelDispatcher>> = {
+        #[cfg(feature = "ascend")]
+        {
+            if let Ok(elf) = std::env::var("DS4_DEVICE_ELF") {
+                let ids = engine_ascend::decode_runner::env_device_ids();
+                let d = engine_ascend::dispatcher::AscendDispatcher::new(
+                    engine_core::dispatch::CpuDispatcher,
+                ).with_devices(std::path::Path::new(&elf), &ids)?;
+                eprintln!(
+                    "[ds4_generate] NPU offload: {:?} on chips {:?}",
+                    d.offloaded_by(),
+                    ids
+                );
+                Some(Box::new(d) as Box<dyn KernelDispatcher>)
+            } else {
+                None
+            }
+        }
+        #[cfg(not(feature = "ascend"))]
+        { None }
+    };
+
     eprintln!(
         "[ds4_generate] prefill {} prompt tokens (max_new={max_new})…",
         ids.len()
     );
     let t0 = std::time::Instant::now();
-    let tokens = generate_greedy_kv(&ids, max_new, &cfg, &sg, true)?;
+    let tokens = generate_greedy_kv_dispatched(
+        &ids, max_new, &cfg, &sg, true,
+        dispatch.as_ref().map(|b| &**b),
+    )?;
     let prefill_done = t0.elapsed().as_secs_f64();
 
     let mut dec = StreamingDecoder::new(&vocab);

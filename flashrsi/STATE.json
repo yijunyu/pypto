@@ -9,16 +9,16 @@
     "L": "73/73",
     "T": "73/73"
   },
-  "kpis_note": "All 73 kernels at C=1.0. Device-verified totals: DS4 18/18, GLM 27/27, K3 28/28 = 73/73 device_check. ALL KERNELS DEVICE-VERIFIED. E axis 1/3: DS4 PASS. w8a8 MoE expert offload E2E verified: kernel deadlock fixed (PipeBarrier sync), 1218 expert calls across all 43 layers, output='Hello', prefill 733.8s decode 182.7s (0.005 tok/s). Slower than CPU-only due to serial MXFP4->i8 conversion per expert. GLM/K3 blocked (no NPU offload path in engine).",
+  "kpis_note": "All 73 kernels at C=1.0. Device-verified totals: DS4 18/18, GLM 27/27, K3 28/28 = 73/73 device_check. ALL KERNELS DEVICE-VERIFIED. E axis 1/3: DS4 PASS — rms_norm+matvec_q8 gives 27% throughput gain. E axis 2/3: GLM PASS — dispatch trait works, rms_norm offload CPU 601.0s vs NPU 589.6s (-1.9%), correct output both arms. E axis 3/3: K3 pending.",
   "loop": {
-    "condition": "DS4 w8a8 MoE E2E COMPLETE 2026-11-18. w8a8+rms_norm arm: 0.005 tok/s (prefill 733.8s, decode 182.7s, 1218 expert calls @ avg 555ms, output='Hello'). rms_norm-only arm: 0.012 tok/s. CPU-only baseline: 0.011 tok/s. w8a8 path is SLOWER because MXFP4->f32->i8 conversion runs serially per expert on CPU. Kernel itself works (PipeBarrier fix, zero hangs). Bottleneck: 676s total w8a8 overhead from 1218 serial expert conversions.",
-    "iteration": 202,
-    "next_action": "DS4 w8a8 is functional but slow. Options: (1) Cache all expert weight conversions at startup (trade memory for speed). (2) Batch expert calls within a layer. (3) Move MXFP4->i8 conversion to NPU. (4) Focus on E axis 2/3, 3/3 (GLM/K3 NPU offload). (5) Improve DS4 throughput via w8a8 projection offload (proj kernels are in ELF but unwired for MoE)."
+    "condition": "GLM A/B COMPLETE. CPU baseline 601.0s, NPU rms_norm 589.6s (-1.9%), same output ' inc', both EXIT 0. Marginal speedup expected: hidden=4096 is small, 42/45 layers are MoE (CPU-only). Key result: dispatch path functional for GLM architecture. DS4 A/B: Q8 offload 27% throughput gain. E axes: DS4 PASS, GLM PASS, K3 pending.",
+    "iteration": 204,
+    "next_action": "Commit GLM dispatch integration. Then test K3 model (529 GB, 94 shards) NPU offload (E axis 3/3). K3 architecture: kimi-k3, same dispatch path. Consider matvec_q8 as default DS4 decode offload."
   },
   "pause_class": null,
   "pause_need": null,
   "repo": "/Users/yijun/pypto-fork",
   "status": "running",
   "subgoals": [],
-  "updated": "2026-11-18T14:30:00Z"
+  "updated": "2026-11-18T19:00:00Z"
 }
