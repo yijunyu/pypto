@@ -5,10 +5,10 @@
   "shapes_source": "rust/ds4-rs-ascend/crates/engine_ascend/src/device.rs LAYER0_KERNELS",
   "generator": "shapes/gen_engine.py",
   "totals": {
-    "kernels": 27,
+    "kernels": 28,
     "tile": 25,
     "pto": 2,
-    "ascendc": 25,
+    "ascendc": 26,
     "device_verified": 15,
     "device_verified_what_it_counts": "COUNTS rows in THIS corpus carrying a device_check with no outstanding attribution caveat, of any date. It is NOT the migration campaign's device-verified count, and as of 2026-11-08 the two differ by exactly 13 across the four corpora -- 46 rows here against 33 banked -- with every one of the 13 accounted for: 10 are in the `engine` corpus, which is outside the campaign's K=72 scope (deepseek_v41, glm_5_3, kimi_k3) and so is never banked by it; the other 3 are kimi_k3's SiTU gate/up rows, which reproduce their recorded max_rel 4.892e-06 exactly and are held back only because that figure meets the 1e-5 this row declares and not the 1e-6 the campaign's tolerance table assigns to f32_elementwise. See each of those rows' device_check_tolerance_conflict_2026_11_08. A row here claims `this kernel was observed correct on device`; a campaign `verified` record additionally claims `these exact bytes were, at the campaign's own tolerance`. The 2026-11-08 sweep is what made the second claim checkable: 13 artefacts across the tree did not derive from their own .tile, and until model_corpora_ascendc_matches_its_emitter.rs landed, only bench/playground16 was gated."
   },
@@ -232,6 +232,14 @@
         "alloc_floats": 34000000,
         "args": 4
       }
+    },
+    "proj_q8mv_engine_1x4096_k4096": {
+      "tile": null,
+      "pto": null,
+      "ascendc": "ascendc/proj_q8mv_engine_1x4096_k4096.cpp",
+      "ascendc_sha256_16": "a635d2d2cef8591f",
+      "device_check": null,
+      "recorded": "added 2026-11-18: Q8 matvec for GLM5.3 attention Q/K/V/O projections (hidden_dim=4096). Adapted from the 1x1024_k4096 template with buf7 sized for 4096 output elements. Compiled into layer0.elf on 910b, symbol verified in nm output. Device verification pending."
     },
     "attn_sink_engine_64heads": {
       "tile": "tile/attn_sink_engine_64heads.tile",

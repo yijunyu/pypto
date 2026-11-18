@@ -178,6 +178,13 @@ pub const LAYER0_KERNELS: &[KernelSpec] = &[
     // the engine's expert storage holds. A w8a8 socket needs (x, w_i8, per-channel scale, offset) and
     // therefore w8a8 expert STORAGE. Registering these names means the engine no longer claims a
     // format it will not use; it does not mean the MoE runs on device yet.
+    // Q8 matvec for GLM5.3 attention projections (Q/K/V/O) and dense layers.
+    // 4096→4096 is hidden_dim→hidden_dim, the dominant shape in GLM attention.
+    KernelSpec {
+        name: "matvec_4096_4096",
+        symbol: "proj_q8mv_engine_1x4096_k4096",
+        partitioning: Partitioning::SingleCore,
+    },
     KernelSpec {
         name: "w8a8_experts_4096_2048",
         symbol: "w8a8_experts_1x2048_k4096",
@@ -1208,6 +1215,7 @@ pub fn q8mv_kernel_for(d_in: usize, d_out: usize) -> Option<&'static str> {
         (1024, 32768) => Some("matvec_1024_32768"),
         (4096, 512) => Some("matvec_4096_512"),
         (8192, 4096) => Some("matvec_8192_4096"),
+        (4096, 4096) => Some("matvec_4096_4096"),
         _ => None,
     }
 }
@@ -1430,8 +1438,8 @@ mod tests {
         }
         assert_eq!(
             LAYER0_KERNELS.len(),
-            13,
-            "eleven layer-0 kernels plus the two mx4pk expert projections"
+            14,
+            "eleven layer-0 kernels, the 4096x4096 q8mv, plus the two w8a8 expert projections"
         );
     }
 
