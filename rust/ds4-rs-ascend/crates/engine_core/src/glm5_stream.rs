@@ -594,10 +594,16 @@ pub fn dequant_mxfp4(bytes: &[u8]) -> Vec<f32> {
     out
 }
 
-/// e8m0 shared micro-exponent → f32. `e == 0` is 2^-127, not a denormal.
+/// e8m0 shared micro-exponent → f32. `e == 0` is 2^-127 (not a denormal),
+/// `e == 255` is NaN per the OCP MX spec — mapped to 0.0 so the block's
+/// dequantized values are all zero (safe for downstream quantisation).
 #[inline]
 pub fn e8m0_to_f32(e: u8) -> f32 {
-    f32::from_bits(if e == 0 { 0x0040_0000 } else { (e as u32) << 23 })
+    f32::from_bits(match e {
+        0 => 0x0040_0000,   // 2^-127
+        255 => 0,           // NaN → 0.0: zeroes out the whole block
+        _ => (e as u32) << 23,
+    })
 }
 
 fn dequant_blocks_serial(ttype: GgmlType, bytes: &[u8], n_elems: usize) -> Result<Vec<f32>> {

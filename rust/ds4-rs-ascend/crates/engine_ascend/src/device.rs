@@ -132,7 +132,8 @@ pub const LAYER0_KERNELS: &[KernelSpec] = &[
         partitioning: Partitioning::SingleCore,
     },
     // All q8mv matvecs are built with KERNEL_DO(1, ...) — single-core ELFs.
-    // Launching them with block_dim > 1 causes a stream sync fault (507035).
+    // No GetBlockIdx: launching at block_dim > 1 fires N identical copies that
+    // race on the same output buffer, hanging aclrtSynchronizeStream.
     KernelSpec {
         name: "matvec_4096_1024",
         symbol: "_Z18ds4_q8mv_4096_1024PaPfS0_S0_",
@@ -168,9 +169,9 @@ pub const LAYER0_KERNELS: &[KernelSpec] = &[
     // deployment does not use, and keeping them while swapping the implementation would have left the
     // name lying about the layout -- the defect this campaign has spent rounds removing.
     //
-    // The symbols are UNMANGLED plus CANN's `_mix_aiv` suffix, because these kernels are emitted as
-    // `extern "C"` (verified by `nm` on the extracted `.aicore_binary`, iteration 111 -- the C++
-    // `_Z30...PfS_S_S_S_` form I predicted was wrong).
+    // The symbols are plain `extern "C"` names (no mangling, no `_mix_aiv` suffix), because these
+    // kernels are compiled as `extern "C"` and the relocatable ELF from `ld.lld -r` carries the
+    // plain symbol. The `_mix_aiv` suffix CANN adds at runtime load is not present in the ELF.
     //
     // THE ARGUMENTS STILL DO NOT MATCH, and that is the one piece not done: the launch
     // (`matvec_mx4pk`) marshals packed nibble planes, halved scales and a PERMUTED x, which is what
@@ -179,13 +180,16 @@ pub const LAYER0_KERNELS: &[KernelSpec] = &[
     // format it will not use; it does not mean the MoE runs on device yet.
     KernelSpec {
         name: "w8a8_experts_4096_2048",
-        symbol: "w8a8_experts_1x2048_k4096_mix_aiv",
-        partitioning: Partitioning::ByRow,
+        symbol: "w8a8_experts_1x2048_k4096",
+        // The emitted kernel has no GetBlockIdx — it loops over all output rows on one
+        // core, like the q8mv kernels. Launching at block_dim > 1 fires N copies that
+        // all walk the same rows, race on the DMA, and hang on the event-flag handshake.
+        partitioning: Partitioning::SingleCore,
     },
     KernelSpec {
         name: "w8a8_experts_2048_4096",
-        symbol: "w8a8_experts_1x4096_k2048_mix_aiv",
-        partitioning: Partitioning::ByRow,
+        symbol: "w8a8_experts_1x4096_k2048",
+        partitioning: Partitioning::SingleCore,
     },
 ];
 
@@ -207,8 +211,9 @@ pub const DECOMPOSITION_KERNELS: &[KernelSpec] = &[
     // The same band width at k=2048, for bisecting the banded launch's k sensitivity.
     KernelSpec {
         name: "w8a8_band_k2048",
-        symbol: "w8a8_experts_1x4096_k2048_mix_aiv",
-        partitioning: Partitioning::ByRow,
+        symbol: "w8a8_experts_1x4096_k2048",
+        // Same kernel as w8a8_experts_2048_4096 — no GetBlockIdx, single-core.
+        partitioning: Partitioning::SingleCore,
     },
     KernelSpec {
         name: "w8a8_lm_head_band",
@@ -341,6 +346,7 @@ mod ffi {
     #[link(name = "ascendcl")]
     extern "C" {
         pub fn aclInit(cfg: *const std::ffi::c_char) -> i32;
+        pub fn aclrtResetDevice(id: i32) -> i32;
         pub fn aclrtSetDevice(id: i32) -> i32;
         pub fn aclrtCreateContext(context: *mut *mut u8, device_id: i32) -> i32;
         pub fn aclrtSetCurrentContext(context: *mut u8) -> i32;
@@ -549,34 +555,49 @@ impl DeviceLaunch {
         use std::ffi::CString;
         static ACL_INIT: std::sync::Once = std::sync::Once::new();
         let mut init_rc = 0;
+        eprintln!("[device] aclInit...");
         ACL_INIT.call_once(|| unsafe {
             init_rc = ffi::aclInit(std::ptr::null());
         });
         if init_rc != 0 {
             bail!("aclInit failed with {init_rc}");
         }
+        eprintln!("[device] reading ELF {}...", elf_path.display());
         let elf = std::fs::read(elf_path)
             .map_err(|e| anyhow::anyhow!("cannot read device ELF {}: {e}", elf_path.display()))?;
 
         unsafe {
+            // Clean up stale device state from killed processes before opening.
+            // aclrtResetDevice frees orphaned HBM and contexts; ignore errors
+            // (the device may not have been opened before in this process).
+            eprintln!("[device] aclrtResetDevice({device_id})...");
+            let rrc = ffi::aclrtResetDevice(device_id);
+            eprintln!("[device] aclrtResetDevice({device_id}) rc={rrc}");
+
+            eprintln!("[device] aclrtSetDevice({device_id})...");
             let rc = ffi::aclrtSetDevice(device_id);
             if rc != 0 {
                 bail!("aclrtSetDevice({device_id}) failed with {rc}");
             }
+            eprintln!("[device] aclrtSetDevice({device_id}) ok");
             // Give this launcher its OWN context on the chip. Two launchers on two chips
             // then have independent contexts; setting the right one current before each
             // launch is what makes rt* binary registration + launch multi-device-safe
             // (aclrtSetDevice alone left chip 0 broken once chip 1 opened — 107003).
             let mut context: *mut u8 = std::ptr::null_mut();
+            eprintln!("[device] aclrtCreateContext({device_id})...");
             let rc = ffi::aclrtCreateContext(&mut context, device_id);
             if rc != 0 {
                 bail!("aclrtCreateContext({device_id}) failed with {rc}");
             }
+            eprintln!("[device] aclrtCreateContext({device_id}) ok");
             let mut stream: *mut u8 = std::ptr::null_mut();
+            eprintln!("[device] aclrtCreateStream...");
             let rc = ffi::aclrtCreateStream(&mut stream);
             if rc != 0 {
                 bail!("aclrtCreateStream failed with {rc}");
             }
+            eprintln!("[device] aclrtCreateStream ok");
 
             // Register the device binary ONCE, process-wide (see `DeviceBinary`). This chip is
             // current now, but the registration serves every chip: later chips reuse the same
@@ -735,6 +756,9 @@ impl DeviceLaunch {
     /// slow them down.
     fn run_f32(&self, spec: &KernelSpec, inputs: &[&[f32]], out_len: usize) -> Result<Vec<f32>> {
         self.check_thread()?;
+        static F32_T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        let debug = std::env::var_os("DS4_LAUNCH_DEBUG").is_some();
+        let t0 = *F32_T0.get_or_init(std::time::Instant::now);
         unsafe {
             self.bind();
             let mut dev: Vec<*mut u8> = Vec::with_capacity(inputs.len() + 1);
@@ -748,6 +772,10 @@ impl DeviceLaunch {
             // Uninitialised device memory in the slack can contain NaN/subnormals that
             // hang the AICORE on a reduction, so the padding must be zeroed.
             const F32_SLACK: usize = 64 * 1024;
+            if debug {
+                let ms = t0.elapsed().as_millis();
+                eprintln!("[launch-f32] +{ms}ms {} allocating {} inputs...", spec.name, inputs.len());
+            }
             for inp in inputs {
                 let bytes = std::mem::size_of_val(*inp);
                 let total = bytes + F32_SLACK;
@@ -785,20 +813,11 @@ impl DeviceLaunch {
 
             let mut args: Vec<*mut u8> = dev.clone();
             args.push(d_out);
-            // ONE BLOCK, WHICH IS WHAT THE HARNESS USES. The harness that certifies every one of these
-            // kernels calls `KERNEL_DO(1, stream, ...)` -- blockDim 1, always -- while this launcher
-            // passed `spec.block_dim(USABLE_AIV)`. The emitted kernels contain no `GetBlockIdx`, so every
-            // block walks all rows: N blocks are N redundant copies contending for the same DMA, and for
-            // the w8a8 expert matvec that deadlocked (eight rounds), while for the q8mv matvecs the
-            // copies are idempotent and merely wasteful -- which is why the model still produced its
-            // BLOCK DIMENSION, TUNABLE FOR ONE EXPERIMENT. Iteration 151 aligned every launch with the
-            // harness's `KERNEL_DO(1, ...)`. That is right for the q8mv matvecs; the w8a8 expert launch
-            // PASSED at iteration 145 with `spec.block_dim(USABLE_AIV)` and hangs with 1, so the value is
-            // now overridable to settle which it is for this kernel.
-            let block_dim: u32 = std::env::var("DS4_BLOCK_DIM")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(1);
+            let block_dim = spec.block_dim(USABLE_AIV);
+            if debug {
+                let ms = t0.elapsed().as_millis();
+                eprintln!("[launch-f32] +{ms}ms {} alloc+copy done, launching block_dim={block_dim}...", spec.name);
+            }
             let rc = ffi::rtKernelLaunch(
                 self.stub(spec.name)?,
                 block_dim,
@@ -807,15 +826,27 @@ impl DeviceLaunch {
                 std::ptr::null_mut(),
                 self.stream,
             );
+            if debug {
+                let ms = t0.elapsed().as_millis();
+                eprintln!("[launch-f32] +{ms}ms {} rtKernelLaunch rc={rc}", spec.name);
+            }
             if rc != 0 {
                 dev.push(d_out);
                 cleanup(&dev);
                 bail!("rtKernelLaunch({}) failed with {rc}", spec.name);
             }
+            if debug {
+                let ms = t0.elapsed().as_millis();
+                eprintln!("[launch-f32] +{ms}ms {} syncing stream...", spec.name);
+            }
             if ffi::aclrtSynchronizeStream(self.stream) != 0 {
                 dev.push(d_out);
                 cleanup(&dev);
                 bail!("stream sync failed after {}", spec.name);
+            }
+            if debug {
+                let ms = t0.elapsed().as_millis();
+                eprintln!("[launch-f32] +{ms}ms {} sync ok", spec.name);
             }
             let mut out = vec![0f32; out_len];
             // Copy back the logical size only — out_bytes carries 64 KiB of
@@ -874,6 +905,12 @@ impl DeviceLaunch {
             if ffi::aclrtMalloc(&mut d_out, d_out_bytes, ffi::MALLOC_HUGE_FIRST) != 0 {
                 cleanup(&dev);
                 bail!("aclrtMalloc({d_out_bytes}) failed for {} output", spec.name);
+            }
+            // Zero the output buffer: same reason as run_f32 — uninitialised slack hangs AICORE.
+            if ffi::aclrtMemset(d_out, d_out_bytes, 0, d_out_bytes) != 0 {
+                ffi::aclrtFree(d_out);
+                cleanup(&dev);
+                bail!("aclrtMemset({d_out_bytes}) failed for {} output", spec.name);
             }
             let mut args: Vec<*mut u8> = dev.clone();
             args.push(d_out);
@@ -934,7 +971,13 @@ impl DeviceLaunch {
             if ffi::aclrtMalloc(&mut p, total, ffi::MALLOC_HUGE_FIRST) != 0 {
                 bail!("aclrtMalloc({total}) failed pinning for {spec_name}");
             }
-            if ffi::aclrtMemcpy(p, bytes.len(), bytes.as_ptr(), bytes.len(), ffi::MEMCPY_H2D)
+            // Zero-pad the WHOLE allocation, then overwrite with the real data.
+            // The emitted kernels read slightly past the logical end; uninitialised
+            // slack hangs the stream just as an unmapped page does (see run_raw_cached).
+            let mut padded = Vec::with_capacity(total);
+            padded.extend_from_slice(bytes);
+            padded.resize(total, 0u8);
+            if ffi::aclrtMemcpy(p, total, padded.as_ptr(), total, ffi::MEMCPY_H2D)
                 != 0
             {
                 ffi::aclrtFree(p);
@@ -1075,34 +1118,55 @@ impl DeviceLaunch {
                 cleanup(&transient);
                 bail!("aclrtMalloc({d_out_bytes}) failed for {} output", spec.name);
             }
+            // Zero the output buffer: uninitialised device memory can contain NaN/subnormals
+            // that hang the AICORE on a reduction (same reason as run_f32's memset).
+            if std::env::var_os("DS4_LAUNCH_DEBUG").is_some() {
+                eprintln!("[launch] {} memset output {d_out_bytes} bytes...", spec.name);
+            }
+            if ffi::aclrtMemset(d_out, d_out_bytes, 0, d_out_bytes) != 0 {
+                ffi::aclrtFree(d_out);
+                cleanup(&transient);
+                bail!("aclrtMemset({d_out_bytes}) failed for {} output", spec.name);
+            }
             args.push(d_out);
             // DS4_LAUNCH_DEBUG: the parameter block, printed BEFORE the launch. run_raw_cached is the
             // path every w8a8 launch takes; a hang then leaves one printed block as evidence, which is
             // exactly what four rounds of post-hoc elimination did not have.
+            let block_dim = spec.block_dim(USABLE_AIV);
             if std::env::var_os("DS4_LAUNCH_DEBUG").is_some() {
                 eprintln!(
-                    "[launch] {} args={} ptbytes={} out_len={} out_bytes={d_out_bytes}",
+                    "[launch] {} args={} ptbytes={} out_len={} out_bytes={d_out_bytes} block_dim={block_dim} ({:?})",
                     spec.name,
                     args.len(),
                     args.len() * std::mem::size_of::<*mut u8>(),
-                    out_len
+                    out_len,
+                    spec.partitioning,
                 );
                 for i in 0..inputs.len() {
                     eprintln!("[launch]   in[{i}] len={}", inputs[i].0.len());
                 }
             }
+            if std::env::var_os("DS4_LAUNCH_DEBUG").is_some() {
+                eprintln!("[launch] {} calling rtKernelLaunch...", spec.name);
+            }
             let rc = ffi::rtKernelLaunch(
                 self.stub(spec.name)?,
-                spec.block_dim(USABLE_AIV),
+                block_dim,
                 args.as_mut_ptr() as *mut u8,
                 (args.len() * std::mem::size_of::<*mut u8>()) as u32,
                 std::ptr::null_mut(),
                 self.stream,
             );
+            if std::env::var_os("DS4_LAUNCH_DEBUG").is_some() {
+                eprintln!("[launch] {} rtKernelLaunch returned rc={rc}", spec.name);
+            }
             if rc != 0 {
                 transient.push(d_out);
                 cleanup(&transient);
                 bail!("rtKernelLaunch({}) failed with {rc}", spec.name);
+            }
+            if std::env::var_os("DS4_LAUNCH_DEBUG").is_some() {
+                eprintln!("[launch] {} calling aclrtSynchronizeStream...", spec.name);
             }
             if ffi::aclrtSynchronizeStream(self.stream) != 0 {
                 transient.push(d_out);
@@ -1291,6 +1355,7 @@ impl crate::launch::KernelLaunch for DeviceLaunch {
         d_out: usize,
     ) -> Result<Vec<f32>> {
         let spec = crate::device::kernel(name)?;
+
         // KERNEL argument order: (x, w, scale, offset, out) -- see the declaration in launch.rs.
         let xb = unsafe { std::slice::from_raw_parts(x.as_ptr() as *const u8, x.len() * 4) };
         let wb = unsafe { std::slice::from_raw_parts(codes.as_ptr() as *const u8, codes.len()) };
@@ -1380,10 +1445,13 @@ mod tests {
             //                  (`w8a8_experts_1x2048_k4096_mix_aiv`). Predicting the C++ form from the
             //                  signature was WRONG (iteration 111), so the check accepts the observed
             //                  form instead of asserting the assumed one.
-            if k.symbol.ends_with("_mix_aiv") && !k.symbol.starts_with("_Z") {
+            // Plain `extern "C"` symbols (no mangling): the w8a8 expert kernels are
+            // compiled as `extern "C"` and the relocatable ELF carries them without the
+            // `_mix_aiv` suffix that CANN adds at runtime load.
+            if !k.symbol.starts_with("_Z") {
                 assert!(
-                    k.symbol.trim_end_matches("_mix_aiv").chars().all(|c| c.is_ascii_alphanumeric() || c == '_'),
-                    "{}: {} is neither mangled nor a plain `_mix_aiv` entry",
+                    k.symbol.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'),
+                    "{}: {} is not a valid C identifier",
                     k.name,
                     k.symbol
                 );

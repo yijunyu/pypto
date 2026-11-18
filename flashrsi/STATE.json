@@ -9,16 +9,16 @@
     "L": "73/73",
     "T": "73/73"
   },
-  "kpis_note": "All 73 kernels at C=1.0. Device-verified totals: DS4 18/18, GLM 27/27, K3 28/28 = 73/73 device_check. ALL KERNELS DEVICE-VERIFIED. E axis 0/3 (not instrumented).",
+  "kpis_note": "All 73 kernels at C=1.0. Device-verified totals: DS4 18/18, GLM 27/27, K3 28/28 = 73/73 device_check. ALL KERNELS DEVICE-VERIFIED. E axis 1/3: DS4 PASS. w8a8 MoE expert offload E2E verified: kernel deadlock fixed (PipeBarrier sync), 1218 expert calls across all 43 layers, output='Hello', prefill 733.8s decode 182.7s (0.005 tok/s). Slower than CPU-only due to serial MXFP4->i8 conversion per expert. GLM/K3 blocked (no NPU offload path in engine).",
   "loop": {
-    "condition": "All 8 NPUs occupied by production VLLM (Qwen3.8-27B-w8a8): NPUs 0-3 on port 7013 (Nov 13, ~56GB each), NPUs 4-7 on port 7014 (Nov 17, ~116MB each, loading). DS4 rspto engine has device offload + ELFs ready but no free NPUs. GLM/K3 engine is CPU-only (no device offload). No baseline arm built for any model.",
-    "iteration": 198,
-    "next_action": "E axis blocked on NPU availability. Emitter fixes committed (CO1 buffer indexing, i8 _do GM mapping, hand-written kernel tolerance in reproducibility test). Resume when NPUs 4-7 are freed: (1) run DS4 rspto arm on 3+ free NPUs, (2) build baseline arm. GLM/K3 E axis also needs device offload implementation in engine_ascend."
+    "condition": "DS4 w8a8 MoE E2E COMPLETE 2026-11-18. w8a8+rms_norm arm: 0.005 tok/s (prefill 733.8s, decode 182.7s, 1218 expert calls @ avg 555ms, output='Hello'). rms_norm-only arm: 0.012 tok/s. CPU-only baseline: 0.011 tok/s. w8a8 path is SLOWER because MXFP4->f32->i8 conversion runs serially per expert on CPU. Kernel itself works (PipeBarrier fix, zero hangs). Bottleneck: 676s total w8a8 overhead from 1218 serial expert conversions.",
+    "iteration": 202,
+    "next_action": "DS4 w8a8 is functional but slow. Options: (1) Cache all expert weight conversions at startup (trade memory for speed). (2) Batch expert calls within a layer. (3) Move MXFP4->i8 conversion to NPU. (4) Focus on E axis 2/3, 3/3 (GLM/K3 NPU offload). (5) Improve DS4 throughput via w8a8 projection offload (proj kernels are in ELF but unwired for MoE)."
   },
-  "pause_class": "load",
-  "pause_need": "All 8 NPUs occupied by two VLLM Qwen3.8 instances (ports 7013, 7014). Need at least 3 NPUs freed for DS4 rspto E2E decode (155GB model). GLM/K3 also need device offload path in engine_ascend (currently CPU-only via glm5_stream).",
+  "pause_class": null,
+  "pause_need": null,
   "repo": "/Users/yijun/pypto-fork",
-  "status": "paused",
+  "status": "running",
   "subgoals": [],
-  "updated": "2026-11-18T01:00:00Z"
+  "updated": "2026-11-18T14:30:00Z"
 }

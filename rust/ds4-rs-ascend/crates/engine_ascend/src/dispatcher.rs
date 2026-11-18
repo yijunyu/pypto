@@ -128,6 +128,12 @@ pub struct AscendDispatcher<D: KernelDispatcher> {
             )>,
         >,
     >,
+    /// Per-channel w8a8 expert triples, keyed like `expert_cache`. Produced by dequanting
+    /// MXFP4 to f32 then per-channel symmetric quantisation to int8 + scale + offset=0.
+    /// ~24 MB per triple (d_out * d_in bytes + 2 * d_out * 4 bytes), smaller than f32's ~100 MB.
+    w8a8_cache: std::sync::Mutex<
+        std::collections::HashMap<(u32, usize), std::sync::Arc<[W8a8Expert; 3]>>,
+    >,
 }
 
 /// One layer's routed-expert source: raw stacked quantised tensors.
@@ -156,6 +162,7 @@ impl<D: KernelDispatcher> AscendDispatcher<D> {
             expert_tables: std::sync::Mutex::new(std::collections::HashMap::new()),
             expert_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
             repack_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
+            w8a8_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
         }
     }
 
@@ -292,6 +299,99 @@ impl<D: KernelDispatcher> AscendDispatcher<D> {
         Some(arc)
     }
 
+    /// One expert's (gate, up, down) as w8a8 planes: dequant MXFP4 → f32, then per-output-channel
+    /// symmetric quantise to int8. The quantisation is: scale = max(|row|) / 127, offset = 0,
+    /// code = clamp(round(val / scale), -127, 127). Same lifetime/cache pattern as `expert_triple`.
+    fn expert_triple_w8a8(
+        &self,
+        t: &ExpertTable,
+        layer_idx: u32,
+        e: usize,
+    ) -> Option<std::sync::Arc<[W8a8Expert; 3]>> {
+        use engine_core::gguf::GgmlType;
+        if e >= t.n_experts || t.ttype != GgmlType::MXFP4 {
+            return None;
+        }
+        let key = (layer_idx, e);
+        if let Some(hit) = self.w8a8_cache.lock().unwrap().get(&key) {
+            return Some(hit.clone());
+        }
+        let t0 = std::time::Instant::now();
+        // Dequant MXFP4 → f32 first (reuses the same byte slicing as expert_triple).
+        let stride_gu = t.d_ffn * t.d_model / 32 * 17;
+        let stride_dn = t.d_model * t.d_ffn / 32 * 17;
+        let slice = |src: (usize, usize), stride: usize| -> Option<&'static [u8]> {
+            let (p, l) = src;
+            if (e + 1) * stride > l { return None; }
+            Some(unsafe { std::slice::from_raw_parts((p + e * stride) as *const u8, stride) })
+        };
+        let g_f32 = engine_core::glm5_stream::dequant_mxfp4(slice(t.gate, stride_gu)?);
+        let u_f32 = engine_core::glm5_stream::dequant_mxfp4(slice(t.up, stride_gu)?);
+        let d_f32 = engine_core::glm5_stream::dequant_mxfp4(slice(t.down, stride_dn)?);
+        // Per-output-channel symmetric quantisation: scale = max(|row|) / 127, offset = 0.
+        // e8m0 exponents 253-254 can overflow large FP4 mantissas to Inf; treat
+        // non-finite values as zero so the kernel never receives NaN scales.
+        let quantize = |f32_plane: &[f32], d_out: usize, d_in: usize| -> W8a8Expert {
+            let mut codes = vec![0i8; d_out * d_in];
+            let mut scale = vec![0f32; d_out];
+            let offset = vec![0f32; d_out];
+            for o in 0..d_out {
+                let row = &f32_plane[o * d_in..(o + 1) * d_in];
+                let amax = row.iter().fold(0f32, |m, &v| {
+                    let a = v.abs();
+                    if a.is_finite() { m.max(a) } else { m }
+                });
+                let s = if amax == 0.0 { 1.0 } else { amax / 127.0 };
+                scale[o] = s;
+                let inv_s = 1.0 / s;
+                for (k, &v) in row.iter().enumerate() {
+                    let v = if v.is_finite() { v } else { 0.0 };
+                    codes[o * d_in + k] = (v * inv_s).round().clamp(-127.0, 127.0) as i8;
+                }
+            }
+            W8a8Expert { codes, scale, offset }
+        };
+        // Diagnostic: count non-finite values in dequantized planes.
+        let count_bad = |v: &[f32]| v.iter().filter(|x| !x.is_finite()).count();
+        let g_bad = count_bad(&g_f32);
+        let u_bad = count_bad(&u_f32);
+        let d_bad = count_bad(&d_f32);
+        if g_bad + u_bad + d_bad > 0 {
+            eprintln!(
+                "[w8a8-conv] layer={layer_idx} expert={e} non-finite dequant: gate={g_bad} up={u_bad} down={d_bad} (of {})",
+                g_f32.len()
+            );
+        }
+        let gate = quantize(&g_f32, t.d_ffn, t.d_model);
+        let up = quantize(&u_f32, t.d_ffn, t.d_model);
+        let down = quantize(&d_f32, t.d_model, t.d_ffn);
+        // Verify post-quantisation data is clean (no NaN scales).
+        let check_clean = |name: &str, e: &W8a8Expert| {
+            let bad_s = e.scale.iter().filter(|x| !x.is_finite()).count();
+            let bad_o = e.offset.iter().filter(|x| !x.is_finite()).count();
+            if bad_s + bad_o > 0 {
+                eprintln!("[w8a8-conv] BUG: {name} has non-finite: scale={bad_s} offset={bad_o}");
+            }
+        };
+        check_clean("gate", &gate);
+        check_clean("up", &up);
+        check_clean("down", &down);
+        let dt = t0.elapsed();
+        {
+            let n = self.w8a8_cache.lock().unwrap().len();
+            eprintln!("[w8a8-conv] layer={layer_idx} expert={e} dt={:.1}ms cache={n}", dt.as_secs_f64() * 1000.0);
+        }
+        let arc = std::sync::Arc::new([gate, up, down]);
+        let mut cache = self.w8a8_cache.lock().unwrap();
+        // ~24 MB per triple at real dims; 512 entries ≈ 12 GB — enough to hold
+        // one full model pass (43 layers × ~7 selected experts ≈ 301 hot entries).
+        if cache.len() >= 512 {
+            cache.clear();
+        }
+        cache.insert(key, arc.clone());
+        Some(arc)
+    }
+
     /// Register `q8` as the raw Q8_0 source of the dequanted `f32_plane`.
     ///
     /// # Safety
@@ -342,6 +442,7 @@ impl<D: KernelDispatcher> AscendDispatcher<D> {
         let d0 = crate::device::DeviceLaunch::open(elf_path, device_ids[0])?;
         let (has_rms, has_q8, has_mx4pk) =
             (d0.has_any("rms_norm"), d0.has_any("matvec_"), d0.has_any("mx4pk"));
+        let has_w8a8_experts = d0.has_any("w8a8_experts");
         // DS4_OFFLOAD: comma-separated list of op families to run on NPU.
         // Default (unset): all available. "rms_norm" = only rms_norm (skip matvec_q8
         // to stay within 64 GB HBM). "rms_norm,matvec_q8" = both.
@@ -361,12 +462,18 @@ impl<D: KernelDispatcher> AscendDispatcher<D> {
         if has_q8 && offload_ok("matvec_q8") {
             self.matvec_q8_launch = Some(dev0.clone());
         }
-        // Only the routed-expert (MXFP4) matvecs can use more than one chip, so extra chips are
+        // Only the routed-expert matvecs can use more than one chip, so extra chips are
         // opened only when the ELF carries those kernels. Without them the request degrades to the
         // first chip rather than opening chips it would immediately drop.
+        // Check for EITHER mx4pk OR w8a8_experts symbols — the ELF may carry one or both.
+        let has_expert_kernels = has_mx4pk || has_w8a8_experts;
         if has_mx4pk {
             self.matvec_mx4pk_launch = Some(dev0.clone());
+        }
+        if has_w8a8_experts && offload_ok("matvec_w8a8_experts") {
             self.matvec_w8a8_experts_launch = Some(dev0.clone());
+        }
+        if has_expert_kernels {
             let mut moe = vec![dev0];
             for &id in &device_ids[1..] {
                 moe.push(std::sync::Arc::new(crate::device::DeviceLaunch::open(elf_path, id)?));
@@ -456,6 +563,11 @@ impl<D: KernelDispatcher> AscendDispatcher<D> {
         // gate clamps upper-only, up clamps symmetrically, and the routing weight is folded
         // into `mid` BEFORE the down projection.
         const CLAMP: f32 = 10.0;
+        // Diagnostic: verify x is finite before launching.
+        let x_bad = x.iter().filter(|v| !v.is_finite()).count();
+        if x_bad > 0 {
+            eprintln!("[w8a8-launch] x has {x_bad} non-finite values out of {}", x.len());
+        }
         let mut acc = vec![0.0f32; x.len()];
         for (&_e, &w_e) in selected.iter().zip(weights.iter()) {
             let gate = l.matvec_w8a8_experts(
@@ -659,6 +771,7 @@ impl<D: KernelDispatcher> KernelDispatcher for AscendDispatcher<D> {
         // it must match. Falls through to the CPU dequant path when no launcher is present.
         if let (Some(t), Some(l)) = (table.as_ref(), dev_for_layer) {
             if t.ttype == engine_core::gguf::GgmlType::MXFP4
+                && self.matvec_mx4pk_launch.is_some()
                 && crate::device::mx4pk_kernel_for(t.d_model, t.d_ffn).is_some()
                 && crate::device::mx4pk_kernel_for(t.d_ffn, t.d_model).is_some()
             {
@@ -697,6 +810,33 @@ impl<D: KernelDispatcher> KernelDispatcher for AscendDispatcher<D> {
                         .unwrap_or_else(|err| panic!("{}: expert down launch: {err}", l.name()));
                     for (av, &yv) in acc.iter_mut().zip(y.iter()) {
                         *av += yv;
+                    }
+                }
+                return acc;
+            }
+        }
+        // W8A8 path: convert MXFP4 experts to per-channel int8 on the fly and dispatch to NPU.
+        // Falls through to CPU f32 when no w8a8 launcher is installed or the table is absent.
+        if let Some(t) = table.as_ref() {
+            if self.matvec_w8a8_experts_launch.is_some()
+                && t.ttype == engine_core::gguf::GgmlType::MXFP4
+            {
+                let mut acc = vec![0.0f32; t.d_model];
+                for (&e, &w_e) in selected.iter().zip(weights.iter()) {
+                    let planes = self.expert_triple_w8a8(t, layer_idx, e).unwrap_or_else(|| {
+                        panic!(
+                            "routed expert {e} of layer {layer_idx} is not convertible to w8a8: \
+                             refusing to decode without it"
+                        )
+                    });
+                    // Reuse moe_routed_step_w8a8's fold for one expert at a time.
+                    let contrib = self
+                        .moe_routed_step_w8a8(x, &[e], &[w_e], &planes, t.d_ffn)
+                        .unwrap_or_else(|err| {
+                            panic!("layer {layer_idx} expert {e} w8a8 launch: {err}")
+                        });
+                    for (a, c) in acc.iter_mut().zip(contrib) {
+                        *a += c;
                     }
                 }
                 return acc;

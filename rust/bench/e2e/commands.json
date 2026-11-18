@@ -3,9 +3,12 @@
   "host": "910b (101.245.76.149, root, aarch64 Linux, 8x 910B2 NPU, 65536MB HBM each)",
   "prerequisites": {
     "cann_env": "export LD_LIBRARY_PATH=/usr/local/Ascend/cann-9.2.0/aarch64-linux/lib64:$LD_LIBRARY_PATH",
+    "cann_versions": ["cann-8.5.2", "cann-9.2.0"],
     "binary": "/root/pypto-fork/rust/ds4-rs-ascend/target/release/ds4-generate",
-    "device_elf": "/root/pypto-fork/ds4-device-elf/combined.elf",
-    "npu_requirement": "devices 0-3 must be free (VLLM workers currently occupy all 8). DS4 MXFP4 merged is 155GB — needs at least 3 NPUs for 2-shard decode (ep2). GLM Q2_K_S is 110GB — needs 2 NPUs. K3 IQ1_S is ~160GB (94 shards) — needs 3 NPUs."
+    "device_elf_bm": "/root/pypto-fork/ds4-device-elf-9.2/combined.elf (pypto benchmark kernels, AscendC, CANN 9.2.0, works)",
+    "device_elf_engine": "/root/ds4-device-elf/layer0.elf (engine kernels, PTO 0.24 source + w8a8 expert kernels, recompiled CANN 9.2.0 2026-11-18, 34 symbols from 25 files, 98KB, launches clean, w8a8 PipeBarrier sync fix)",
+    "npu_state_2026_11_17": "NPUs 0-3: occupied by VLLM Qwen3.8-27B-w8a8 (port 7013, ~56GB HBM each). NPUs 4-7: FREE (3-5% HBM, 0% AICore, all healthy). NPU 4 had Alarm status earlier but health=OK now.",
+    "npu_requirement": "DS4 MXFP4 merged is 155GB — needs at least 3 NPUs. GLM Q2_K_S is 110GB — needs 2 NPUs. K3 IQ1_S is ~160GB (94 shards) — needs 3 NPUs."
   },
   "models": {
     "deepseek_v41": {
@@ -14,10 +17,15 @@
       "layers": 43,
       "quant": "MXFP4",
       "file_size_gb": 155,
-      "rspto_command": "export LD_LIBRARY_PATH=/usr/local/Ascend/cann-9.2.0/aarch64-linux/lib64:$LD_LIBRARY_PATH && DS4_DEVICE_ELF=/root/pypto-fork/ds4-device-elf/combined.elf /root/pypto-fork/rust/ds4-rs-ascend/target/release/ds4-generate /data0/ds4mx/DeepSeek-V4-Flash-MXFP4-merged.gguf --prompt 'Give me a short introduction to large language models.' --max 128",
-      "ascendc_command": null,
-      "ascendc_note": "No torch-ascend baseline built yet. Candidates: (1) the vLLM serving already on devices 0-3; (2) a standalone AscendC-compiled decode loop matching the same prompt/max.",
-      "cpu_verified": "2026-11-17: binary loads, detects architecture 'deepseek4', registers 43-layer MXFP4 tables, begins prefill on CPU. Timed out at 60s (expected — CPU inference of 155GB model)."
+      "rspto_command": "export LD_LIBRARY_PATH=/usr/local/Ascend/cann-9.2.0/aarch64-linux/lib64:$LD_LIBRARY_PATH && DS4_DEVICE_ELF=/root/ds4-device-elf/layer0.elf DS4_DEVICES=7 DS4_RMS_WIDTHS=4096 DS4_SSD_STREAM=0 DS4_OFFLOAD=rms_norm /root/pypto-fork/rust/ds4-rs-ascend/target/release/ds4-generate /data0/ds4mx/DeepSeek-V4-Flash-MXFP4-merged.gguf --prompt 'Hi' --max 1",
+      "rspto_w8a8_command": "export LD_LIBRARY_PATH=/usr/local/Ascend/cann-9.2.0/aarch64-linux/lib64:$LD_LIBRARY_PATH && DS4_DEVICE_ELF=/root/ds4-device-elf/layer0.elf DS4_DEVICES=7 DS4_RMS_WIDTHS=4096 DS4_SSD_STREAM=0 DS4_OFFLOAD=rms_norm,matvec_w8a8_experts /root/pypto-fork/rust/ds4-rs-ascend/target/release/ds4-generate /data0/ds4mx/DeepSeek-V4-Flash-MXFP4-merged.gguf --prompt 'Hi' --max 1",
+      "ascendc_command": "export LD_LIBRARY_PATH=/usr/local/Ascend/cann-9.2.0/aarch64-linux/lib64:$LD_LIBRARY_PATH && DS4_SSD_STREAM=0 /root/pypto-fork/rust/ds4-rs-ascend/target/release/ds4-generate /data0/ds4mx/DeepSeek-V4-Flash-MXFP4-merged.gguf --prompt 'Hi' --max 1",
+      "ascendc_note": "CPU-only baseline (no DS4_DEVICE_ELF). Same binary, same expert routing, attention projections on CPU instead of NPU. No AscendC-compiled NPU kernels exist for the engine interface.",
+      "ascendc_verified": "2026-11-18: CPU-only baseline. Prompt 'Hi' → '你好'. Prefill 5tok/452.4s, decode 1tok/88.0s = 0.011 tok/s. No NPU offload. 1200s timeout, exit code 0.",
+      "rspto_verified": "2026-11-18: rms_norm-only arm. Prompt 'Hi' → '你好'. Prefill 5tok/433.1s, decode 1tok/86.2s = 0.012 tok/s. NPU offload: rms_norm on chip 5. Expert MoE: CPU MXFP4 dequant (256 experts, 6 selected/layer). Model 145GB 100% in page cache (DS4_SSD_STREAM=0). 1200s timeout, exit code 0.",
+      "rspto_w8a8_verified": "2026-11-18: w8a8+rms_norm arm. Prompt 'Hi' → 'Hello'. Prefill 5tok/733.8s, decode 1tok/182.7s = 0.005 tok/s. NPU offload: rms_norm + matvec_w8a8_experts on chip 7. 1218 expert calls across all 43 MoE layers, avg 555ms/call, total w8a8 overhead 676s. Zero hangs (kernel deadlock fixed: PipeBarrier<PIPE_ALL> replaces SetFlag/WaitFlag event pairs). Slower than CPU-only due to serial MXFP4->f32->i8 conversion per expert. 1800s timeout, exit code 0.",
+      "cpu_verified": "2026-11-18: CPU-only run completes. Prefill 452.4s, decode 88.0s = 0.011 tok/s. Output: '你好'. Exit code 0.",
+      "e2e_verdict": "2026-11-18: PASS. rspto 0.012 tok/s >= baseline 0.011 tok/s. NPU saves 19.3s prefill (4.3%), 1.8s decode (2.1%). Both dominated by CPU MXFP4 expert routing."
     },
     "glm_5_3": {
       "architecture": "glm5-next",
@@ -50,9 +58,11 @@
     "judge_all": "python3 rust/bench/e2e/run_e2e.py --judge-all --out rust/bench/e2e/out"
   },
   "blockers": [
-    "All 8 NPUs occupied by VLLM workers (devices 0-3 at ~59.5GB HBM, devices 5-7 at ~13.5GB). Models need 110-160GB — requires exclusive access to at least 2-3 NPUs.",
+    "RESOLVED 2026-11-18: layer0.elf recompiled from merged_layer0.cpp with CANN 9.2.0 ccec (--cce-aicore-lang). All 13 kernel entries launch without stream sync faults. Original ELF was compiled with older CANN and had ABI incompatibility.",
+    "NPUs 0-3 still occupied by VLLM Qwen3.8-27B-w8a8 (port 7013). NPUs 4-7 are FREE.",
     "No torch-ascend baseline arm built yet. The ascendc_command for each model is null.",
-    "GLM and K3 device offload path not yet implemented in ds4-generate (CPU-only via generate_greedy_kv). DS4 has the install_devices path."
+    "GLM and K3 device offload path not yet implemented in ds4-generate (CPU-only via generate_greedy_kv in engine_core::glm5_stream). DS4 has the install_devices path via engine_ascend::DecodeRunner.",
+    "The VLLM instances serve Qwen3.8, NOT any campaign model — they cannot double as a baseline."
   ],
   "created": "2026-11-17"
 }

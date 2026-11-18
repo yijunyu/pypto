@@ -63,31 +63,24 @@ public:
         __v3 = 0;
         AscendC::DataCopy(buf0, gm0Tensor, (1) * (4096));
         { // tile_matvec_w8a8: y[i] = sum_k a[k] * ((q - off[i]) * sc[i])
+          // Synchronization: PipeBarrier<PIPE_ALL> between iterations instead of
+          // SetFlag/WaitFlag event pairs. The event-flag approach deadlocks on
+          // dav-c220-vec (910B2) when V_MTE2 and V_S flags are used in a loop —
+          // verified by bisection: bare DataCopy+Cast+ReduceSum passes, adding
+          // the V_MTE2/V_S flag loop hangs at 2 iterations.
           int __n = (__v2); int __k = (__v1);
-          // The V->MTE2 flag is PRIMED before the loop. A WaitFlag with no preceding SetFlag blocks
-          // on the first iteration and the kernel never starts -- which is exactly what the first
-          // attempt at this fix did.
-          AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID1);
           const int __band = 2048;
           for (int __b = 0; __b < __n; __b += __band) {
           const int __nb = (__n - __b < __band) ? (__n - __b) : __band;
           AscendC::DataCopy(buf9, gm2Tensor[__b], __nb);
           AscendC::DataCopy(buf10, gm3Tensor[__b], __nb);
-          AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID0);
-          AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID0);
+          AscendC::PipeBarrier<PIPE_ALL>();
           for (int __i = __b; __i < __b + __nb; ++__i) {
-            // THREE dependencies, not two. MTE2->V orders the copy-in before the cast, V->S orders
-            // the reduction before the scalar readback -- and V->MTE2 orders the NEXT row's copy
-            // against THIS row's cast, which is a write-after-read hazard on buf_w8. Without it the
-            // DMA of row i+1 may land while row i's cast is still reading, which corrupts a subset
-            // of the outputs; it went unnoticed at k=1024/4096 and produced 25 +inf of 4096 at
-            // k=8192, where the cast is long enough for the race to be hit.
-            AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID1);
+            AscendC::PipeBarrier<PIPE_ALL>();
             AscendC::DataCopy(buf1, gm1Tensor[__i * __k], __k);
             AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
             AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
             AscendC::Cast(buf2, buf1, AscendC::RoundMode::CAST_NONE, __k);
-            AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID1);
             AscendC::PipeBarrier<PIPE_V>();
             AscendC::Cast(buf3, buf2, AscendC::RoundMode::CAST_NONE, __k);
             AscendC::PipeBarrier<PIPE_V>();
@@ -100,8 +93,7 @@ public:
             AscendC::Mul(buf5, buf0, buf3, __k);
             AscendC::PipeBarrier<PIPE_V>();
             AscendC::ReduceSum(buf7, buf5, buf6, __k);
-            AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
-            AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+            AscendC::PipeBarrier<PIPE_ALL>();
             buf8.SetValue(__i, buf7.GetValue(0));
           }
             }
