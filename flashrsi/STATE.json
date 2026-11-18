@@ -11,14 +11,14 @@
   },
   "kpis_note": "All 73 kernels at C=1.0. Device-verified totals: DS4 18/18, GLM 27/27, K3 28/28 = 73/73 device_check. ALL KERNELS DEVICE-VERIFIED. E axis 1/3: DS4 PASS — rms_norm+matvec_q8 gives 27% throughput gain. E axis 2/3: GLM PASS — dispatch trait works, rms_norm offload CPU 601.0s vs NPU 589.6s (-1.9%), correct output both arms. E axis 3/3: K3 PASS (functional) — kimi-k3 arch detected, NPU dispatch init confirmed, prefill started. DS4 rms_norm ALL WIDTHS UNLOCKED: 4096+1024+512 all pass (zero-fill slack fix), decode 83.8s vs 88.6s = 5.4% speedup.",
   "loop": {
-    "condition": "rms_norm 1024/512 hang RESOLVED — root cause was uninitialised slack memory containing NaN/subnormals that stalled AICORE reductions. The 64 KiB zero-filled padding in run_f32 fixes all three widths. DS4_RMS_WIDTHS default changed from '4096' to '4096,1024,512'. Measured: prefill 404.8s (vs 398.9s baseline, within noise), decode 83.8s (vs 88.6s, -5.4%). EXIT 0, output '你好', correct.",
-    "iteration": 207,
-    "next_action": "rms_norm all-widths deployed to 910b (rebuild done). Full-offload cold-start timed out at 615s due to w8a8 expert conversion overhead (333 experts × 600-700ms), not rms_norm. The rms_norm-only test (all widths) completed cleanly: 404.8s prefill, 83.8s decode, EXIT 0. Next cycle priorities: (1) Integrate attention kernel offload into DS4 decode loop (attn_sink, attn_s1/s2 in ELF, largest remaining CPU fraction). (2) Write f32 matvec NPU kernel for GLM dense layers. (3) Profile DS4 decode bottleneck breakdown. (4) Warm-cache full-offload A/B to measure combined rms_norm(all)+matvec_q8 gain."
+    "condition": "Decode profiler + attention sub-profiler deployed and measured on GLM5.3 (45 layers, hidden=4096, 64 heads, hd=128). Top-level: MLP 64%, attn 29%, other 5%, dequant 1%, rms_norm ~0%. Attention sub-profile (layer 0): QKV proj 565ms, core_attn 0ms, O proj 190ms — projections dominate at short n_kv (prefill). The 29% attention cost is almost entirely weight dequant + CPU matvec, NOT the attention dot-product.",
+    "iteration": 209,
+    "next_action": "Key insight: attention cost (29%) at short-sequence is dominated by QKV+O projection matvecs (4096→4096), not dot-product attention. Need NPU matvec kernel for 4096→4096 shape to accelerate these. DS4 rms_norm-only profiling run still in background (600s timeout). Next cycle priorities: (1) Emit 4096→4096 f32 matvec NPU kernel — would accelerate both attention projections and dense MLP layers. (2) For long-sequence: attention_sink_batched kernel for core dot-product attention as n_kv grows. (3) DS4-specific profiling with warm cache to measure MLA vs standard attention cost distribution."
   },
   "pause_class": null,
   "pause_need": null,
   "repo": "/Users/yijun/pypto-fork",
   "status": "running",
   "subgoals": [],
-  "updated": "2026-11-18T21:00:00Z"
+  "updated": "2026-11-19T01:30:00Z"
 }
