@@ -277,12 +277,12 @@ pub fn check_rms_eps(eps: f32) -> Result<()> {
 /// served and must be refused rather than rounded to the nearest. Layer 0 needs exactly these three:
 /// 4096 for the attention and FFN norms, 1024 for the Q-A norm, 512 for the KV-A norm.
 pub fn select_rms_kernel(d: usize) -> Result<&'static KernelSpec> {
-    // DS4_RMS_WIDTHS: comma-separated widths to offload (default "4096").
-    // rms_norm_1024 and _512 hang on stream sync — skip them until the kernel
-    // is fixed, so the 4096-width path (proven in iteration 0) keeps the engine
-    // running while the smaller variants are debugged.
+    // DS4_RMS_WIDTHS: comma-separated widths to offload (default "4096,1024,512").
+    // The 1024/512 hang was caused by uninitialised device-memory slack containing
+    // NaN/subnormals that stalled the AICORE reduction.  Fixed by zero-filling the
+    // 64 KiB slack padding in run_f32 (see the ZERO-FILLED comment there).
     let allowed: Vec<usize> = std::env::var("DS4_RMS_WIDTHS")
-        .unwrap_or_else(|_| "4096".into())
+        .unwrap_or_else(|_| "4096,1024,512".into())
         .split(',')
         .filter_map(|s| s.trim().parse().ok())
         .collect();
