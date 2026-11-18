@@ -2053,6 +2053,7 @@ fn attention_decode_step_standard(
 ) -> Result<(Vec<f32>, Option<Vec<usize>>)> {
     let hidden = cfg.hidden_size;
     let nh = cfg.num_attention_heads;
+    let prof = glm_prof_on();
 
     let q_name = format!("blk.{layer}.attn_q.weight");
     let k_name = format!("blk.{layer}.attn_k.weight");
@@ -2067,6 +2068,7 @@ fn attention_decode_step_standard(
     let v_head_dim = v_out_dim / n_kv_heads;
 
     // Q for the single new token.
+    let t0 = std::time::Instant::now();
     let w_q = g.dequant_name(&q_name)?;
     let q = linear(x, 1, hidden, &w_q, q_out_dim);
     drop(w_q);
@@ -2079,12 +2081,16 @@ fn attention_decode_step_standard(
     let v_new = linear(x, 1, hidden, &w_v, v_out_dim);
     drop(w_v);
 
+    // O projection is timed separately below.
+    let proj_ns = t0.elapsed().as_nanos();
+
     kv.std_k.extend_from_slice(&k_new);
     kv.std_v.extend_from_slice(&v_new);
     let n_kv = pos + 1;
 
     let scale = (head_dim as f32).powf(-0.5);
     let mut out = vec![0.0f32; q_out_dim];
+    let t0 = std::time::Instant::now();
 
     for h in 0..nh {
         let kv_h = h * n_kv_heads / nh;
@@ -2123,11 +2129,22 @@ fn attention_decode_step_standard(
         }
     }
 
+    let core_ns = t0.elapsed().as_nanos();
+
     // O projection.
+    let t0 = std::time::Instant::now();
     let o_in_dim = g.dims_of(&o_name).map(|d| d[0] as usize).unwrap_or(q_out_dim);
     let w_o = g.dequant_name(&o_name)?;
     let attn_out = linear(&out, 1, o_in_dim, &w_o, hidden);
     drop(w_o);
+    let oproj_ns = t0.elapsed().as_nanos();
+
+    if prof && layer == 0 {
+        eprintln!(
+            "[attn-prof] pos={pos} layer={layer} qkv_proj={}ms core_attn={}ms o_proj={}ms  n_kv={n_kv} nh={nh} hd={head_dim}",
+            proj_ns / 1_000_000, core_ns / 1_000_000, oproj_ns / 1_000_000
+        );
+    }
 
     Ok((attn_out, None))
 }
